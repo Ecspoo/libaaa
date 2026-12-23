@@ -29,11 +29,12 @@ jobs:
         run: cargo build --release -p libaaa-wasm --target wasm32-unknown-unknown
       - name: Generate wasm-bindgen web package
         run: |
-          WBG_VER=$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
-          curl -fL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WBG_VER}/wasm-bindgen-${WBG_VER}-x86_64-unknown-linux-gnu.tar.gz" \
+          WBG_VER=$(tr -d '\r' < Cargo.lock | awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/, "", $3); print $3; exit}')
+          echo "Using wasm-bindgen ${WBG_VER}"
+          curl -fL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WBG_VER}/wasm-bindgen-${WBG_VER}-x86_64-unknown-linux-musl.tar.gz" \
             | tar -xz -C /tmp
           mkdir -p _site/pkg _site/assets
-          "/tmp/wasm-bindgen-${WBG_VER}-x86_64-unknown-linux-gnu/wasm-bindgen" \
+          "/tmp/wasm-bindgen-${WBG_VER}-x86_64-unknown-linux-musl/wasm-bindgen" \
             target/wasm32-unknown-unknown/release/libaaa_wasm.wasm \
             --target web --out-dir _site/pkg
       - name: Assemble static site
