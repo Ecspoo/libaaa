@@ -422,6 +422,7 @@ name = "libaaa-wasm"
 version = "0.1.0"
 dependencies = [
  "getrandom",
+ "js-sys",
  "libaaa-core",
  "wasm-bindgen",
 ]

@@ -13,6 +13,8 @@
 
 # Bindings & packaging
 /pkg
+/web/pkg
+/_site
 /dist
 /build
 *.egg-info

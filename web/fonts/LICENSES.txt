@@ -1,0 +1,7 @@
+Bundled fonts in this directory are distributed under the SIL Open Font License, Version 1.1 (OFL-1.1):
+
+- Inter-Regular.ttf — The Inter Project Authors (https://github.com/rsms/inter)
+- IBMPlexSerif-Regular.ttf — IBM Corp. (https://github.com/IBM/plex)
+- JetBrainsMono-Regular.ttf — JetBrains s.r.o. (https://github.com/JetBrains/JetBrainsMono)
+
+Full OFL 1.1 license text: https://openfontlicense.org/open-font-license-official-text/

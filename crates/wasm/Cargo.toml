@@ -13,6 +13,7 @@ categories.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+js-sys = "0.3"
 libaaa-core.workspace = true
 wasm-bindgen.workspace = true
 

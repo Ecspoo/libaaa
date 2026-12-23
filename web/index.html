@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>libaaa — Advanced ASCII Art</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <header class="brand">
+        <div class="brand-row">
+          <h1>libaaa</h1>
+          <a class="repo-link" href="https://github.com/Ecspoo/libaaa" target="_blank" rel="noopener">GitHub</a>
+        </div>
+        <p class="subtitle">Font-aware ASCII &amp; proportional typesetting</p>
+      </header>
+
+      <div class="controls">
+        <section class="group">
+          <div class="group-head">
+            <span class="label">Source</span>
+            <span class="meta" id="source-meta">loading...</span>
+          </div>
+          <div class="seg-row">
+            <button type="button" class="seg active" data-sample="sample.png">sample.png</button>
+            <button type="button" class="seg" data-sample="sample.gif">sample.gif</button>
+            <label class="seg file-btn">
+              <span>Upload</span>
+              <input type="file" id="image-input" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/tiff">
+            </label>
+          </div>
+        </section>
+
+        <section class="group">
+          <div class="group-head">
+            <span class="label">Font</span>
+            <span class="meta" id="font-meta">loading...</span>
+          </div>
+          <div class="field-row">
+            <select id="font-select" aria-label="Built-in font">
+              <option value="inter" selected>Inter (Proportional)</option>
+              <option value="ibm-plex-serif">IBM Plex Serif (Proportional)</option>
+              <option value="jetbrains-mono">JetBrains Mono (Mono)</option>
+            </select>
+            <label class="btn-outline file-btn">
+              <span>.ttf / .otf</span>
+              <input type="file" id="font-input" accept=".ttf,.otf,font/ttf,font/otf">
+            </label>
+          </div>
+        </section>
+
+        <section class="group">
+          <div class="group-head">
+            <span class="label">Layout</span>
+            <span class="meta" id="layout-note"></span>
+          </div>
+          <div class="seg-row">
+            <button type="button" class="seg" id="btn-layout-mono" data-layout="mono">Mono</button>
+            <button type="button" class="seg active" id="btn-layout-prop" data-layout="proportional">Proportional</button>
+          </div>
+        </section>
+
+        <section class="group">
+          <div class="group-head">
+            <label class="label" for="preset-select">Charset</label>
+          </div>
+          <div class="field-row">
+            <select id="preset-select">
+              <option value="ascii" selected>ascii</option>
+              <option value="simple">simple</option>
+              <option value="extended">extended</option>
+              <option value="all">all</option>
+            </select>
+          </div>
+        </section>
+
+        <section class="group">
+          <div class="group-head">
+            <label class="label" for="cols-range">Cols</label>
+            <span class="val" id="cols-val">64</span>
+          </div>
+          <input type="range" id="cols-range" min="24" max="150" step="2" value="64">
+        </section>
+
+        <section class="group">
+          <div class="group-head">
+            <span class="label">Tone &amp; Color</span>
+          </div>
+          <div class="seg-row">
+            <button type="button" class="seg" data-color="false">Monochrome</button>
+            <button type="button" class="seg active" data-color="true">Color</button>
+          </div>
+          <div class="seg-row">
+            <button type="button" class="seg active" data-invert="false">Dark</button>
+            <button type="button" class="seg" data-invert="true">Light (Invert)</button>
+          </div>
+          <div class="field-row" id="color-mode-row">
+            <span class="sub-label">Color mode</span>
+            <select id="color-mode-select">
+              <option value="compensated" selected>compensated (Oklab)</option>
+              <option value="constant">constant</option>
+              <option value="original">original</option>
+            </select>
+          </div>
+        </section>
+
+        <details class="group tuning">
+          <summary class="group-head">
+            <span class="label">Parameters</span>
+            <span class="meta">expand</span>
+          </summary>
+          <div class="sliders">
+            <div class="slider-item">
+              <div class="slider-head"><span>Gamma</span><span class="val" id="gamma-val">1.00</span></div>
+              <input type="range" id="gamma-range" min="0.4" max="2.4" step="0.05" value="1.0">
+            </div>
+            <div class="slider-item">
+              <div class="slider-head"><span>Sharpen</span><span class="val" id="sharpen-val">0.35</span></div>
+              <input type="range" id="sharpen-range" min="0.0" max="1.5" step="0.05" value="0.35">
+            </div>
+            <div class="slider-item">
+              <div class="slider-head"><span>Dither</span><span class="val" id="dither-val">0.25</span></div>
+              <input type="range" id="dither-range" min="0.0" max="0.6" step="0.05" value="0.25">
+            </div>
+            <div class="slider-item">
+              <div class="slider-head"><span>Repeat Penalty</span><span class="val" id="repeat-val">0.06</span></div>
+              <input type="range" id="repeat-range" min="0.0" max="0.2" step="0.01" value="0.06">
+            </div>
+            <div class="slider-item">
+              <div class="slider-head"><span>Temperature</span><span class="val" id="temp-val">0.05</span></div>
+              <input type="range" id="temp-range" min="0.0" max="0.5" step="0.01" value="0.05">
+            </div>
+            <div class="slider-item">
+              <div class="slider-head"><span>Kern Threshold (px)</span><span class="val" id="kern-val">0.25</span></div>
+              <input type="range" id="kern-range" min="0.0" max="1.5" step="0.05" value="0.25">
+            </div>
+            <div class="slider-item">
+              <div class="slider-head"><span>Temporal Threshold</span><span class="val" id="temporal-val">0.03</span></div>
+              <input type="range" id="temporal-range" min="0.0" max="0.15" step="0.005" value="0.03">
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <footer class="export-bar">
+        <button type="button" class="btn-primary" id="btn-copy">Copy Text</button>
+        <button type="button" class="btn-outline" id="btn-dl-txt">TXT</button>
+        <button type="button" class="btn-outline" id="btn-dl-html">HTML</button>
+      </footer>
+    </aside>
+
+    <main class="workspace" id="dropzone">
+      <div class="toolbar">
+        <div class="status-wrap">
+          <span class="spinner hidden" id="status-spinner" aria-hidden="true"></span>
+          <div class="status tabular" id="status-text">initializing wasm...</div>
+        </div>
+        <div class="toolbar-actions">
+          <div class="anim-controls hidden" id="anim-controls">
+            <button type="button" class="btn-ghost" id="btn-play-pause">Pause</button>
+            <span class="meta tabular" id="frame-counter">01 / 01</span>
+          </div>
+          <button type="button" class="btn-ghost" id="btn-compare" title="Hold to inspect original image">Original</button>
+          <button type="button" class="btn-ghost active" id="btn-fit">Fit</button>
+        </div>
+        <div class="progress-track" id="progress-track" aria-hidden="true">
+          <div class="progress-fill" id="progress-fill"></div>
+        </div>
+      </div>
+
+      <div class="viewport" id="viewport">
+        <div class="canvas-frame" id="canvas-frame">
+          <pre id="stage" class="stage"></pre>
+          <img id="original-overlay" class="original-overlay hidden" alt="Original source">
+          <canvas id="original-canvas" class="original-overlay hidden" aria-label="Original animation frame"></canvas>
+        </div>
+      </div>
+
+      <div class="drop-hint hidden" id="drop-hint">Drop image (PNG, JPEG, WebP, GIF) or font (.ttf, .otf)</div>
+    </main>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
