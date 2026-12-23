@@ -1,0 +1,18 @@
+[package]
+name = "libaaa-python"
+description = "Python native extension bindings for libaaa (Advanced ASCII Art)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "libaaa"
+crate-type = ["cdylib"]
+
+[dependencies]
+libaaa-core = { workspace = true, features = ["parallel"] }
+pyo3.workspace = true

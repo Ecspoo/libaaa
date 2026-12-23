@@ -1,0 +1,16 @@
+[package]
+name = "libaaa-ffi"
+description = "C/C++ FFI bindings for libaaa (Advanced ASCII Art)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+libaaa-core = { workspace = true, features = ["parallel"] }

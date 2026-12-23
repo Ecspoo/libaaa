@@ -1,0 +1,26 @@
+# Build artifacts
+/target
+**/*.rs.bk
+*.pdb
+*.so
+*.dylib
+*.dll
+*.pyd
+
+# Generated experiment outputs
+/*.html
+/*.txt
+
+# Bindings & packaging
+/pkg
+/dist
+/build
+*.egg-info
+__pycache__/
+.venv/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

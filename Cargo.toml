@@ -1,0 +1,32 @@
+[workspace]
+members = [
+    "crates/core",
+    "crates/cli",
+    "crates/wasm",
+    "crates/ffi",
+    "crates/python",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/Ecspoo/libaaa"
+readme = "README.md"
+keywords = ["ascii-art", "typography", "font", "proportional", "cli"]
+categories = ["multimedia::images", "graphics", "command-line-utilities"]
+
+[workspace.dependencies]
+libaaa-core = { path = "crates/core" }
+base64 = "0.21"
+clap = { version = "4", features = ["derive"] }
+fontdue = "0.7"
+getrandom = { version = "0.2", features = ["js"] }
+image = { version = "0.24", default-features = false }
+kdtree = "0.7"
+pyo3 = { version = "0.18", features = ["extension-module"] }
+rand = "0.8"
+rayon = "1.10"
+ttf-parser = "0.15"
+wasm-bindgen = "0.2"

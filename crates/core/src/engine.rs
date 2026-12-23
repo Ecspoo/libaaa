@@ -1,0 +1,642 @@
+use crate::animation::{
+    decode_animation_frames, format_animated_html, AnimationFrame, TemporalStats, TemporalTracker,
+};
+use crate::color::ColorMode;
+use crate::decode::decode_image_bytes;
+use crate::font::FontManager;
+use crate::generator::{
+    render_mono_frame_body, render_mono_html, render_mono_text, render_proportional_frame_body,
+    render_proportional_html, render_proportional_text, LayoutMode, ProportionalRenderStats,
+    RenderOptions,
+};
+use crate::matcher::{
+    CharacterMatcher, LibraryInfo, ProportionalLibraryInfo, ProportionalMatcher,
+};
+use crate::preset::{resolve_preset, DEFAULT_BLOCK_BLACKLIST};
+use crate::shaping::DEFAULT_KERN_THRESHOLD_PX;
+use image::DynamicImage;
+use std::sync::{Arc, Mutex};
+
+const MAX_CACHE_ENTRIES: usize = 4;
+
+/// Full rendering configuration consumed by `Engine::render` and `Engine::render_bytes`.
+#[derive(Debug, Clone)]
+pub struct EngineRenderConfig {
+    pub size_pt: f32,
+    pub dpi: f32,
+    pub layout: LayoutMode,
+    pub kern_threshold: f32,
+    pub preset: Option<String>,
+    pub whitelist: Option<String>,
+    pub blacklist: Option<String>,
+    pub allow_blocks: bool,
+    pub html: bool,
+    pub embed_font: bool,
+    pub font_name: String,
+    pub render: RenderOptions,
+}
+
+impl Default for EngineRenderConfig {
+    fn default() -> Self {
+        Self {
+            size_pt: 12.0,
+            dpi: 96.0,
+            layout: LayoutMode::Mono,
+            kern_threshold: DEFAULT_KERN_THRESHOLD_PX,
+            preset: Some("ascii".to_string()),
+            whitelist: None,
+            blacklist: None,
+            allow_blocks: false,
+            html: false,
+            embed_font: true,
+            font_name: "CustomFont".to_string(),
+            render: RenderOptions::default(),
+        }
+    }
+}
+
+/// Indexed library diagnostics returned alongside rendered output.
+#[derive(Debug, Clone)]
+pub enum LibraryMetrics {
+    Mono(LibraryInfo),
+    Proportional(ProportionalLibraryInfo),
+}
+
+/// Complete output of a single `Engine::render` invocation.
+#[derive(Debug, Clone)]
+pub struct RenderOutput {
+    pub content: String,
+    pub library: LibraryMetrics,
+    pub proportional_stats: Option<ProportionalRenderStats>,
+    pub cache_hit: bool,
+}
+
+/// Complete output of an animated GIF render pass.
+#[derive(Debug, Clone)]
+pub struct AnimationOutput {
+    pub frames: Vec<AnimationFrame>,
+    /// Populated with a self-contained animated HTML document when `cfg.html == true`.
+    pub html_document: Option<String>,
+    pub library: LibraryMetrics,
+    pub temporal: TemporalStats,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CacheKey {
+    layout: LayoutMode,
+    size_pt_bits: u32,
+    dpi_bits: u32,
+    whitelist: Option<String>,
+    blacklist: Option<String>,
+}
+
+enum CachedLibrary {
+    Mono {
+        matcher: CharacterMatcher,
+        info: LibraryInfo,
+    },
+    Proportional {
+        matcher: ProportionalMatcher,
+        info: ProportionalLibraryInfo,
+    },
+}
+
+/// High-level, thread-safe rendering facade shared by CLI, WASM, Python, and C FFI frontends.
+///
+/// Maintains a bounded LRU cache of immutable `Arc`-wrapped glyph libraries so repeated and
+/// concurrent `render()` calls run lock-free after cache lookup.
+pub struct Engine {
+    font_data: Vec<u8>,
+    manager: FontManager,
+    cache: Mutex<Vec<(CacheKey, Arc<CachedLibrary>)>>,
+}
+
+impl Engine {
+    pub fn new(font_data: Vec<u8>) -> Result<Self, String> {
+        let manager =
+            FontManager::new(&font_data).map_err(|e| format!("failed to parse font: {}", e))?;
+        Ok(Self {
+            font_data,
+            manager,
+            cache: Mutex::new(Vec::with_capacity(MAX_CACHE_ENTRIES)),
+        })
+    }
+
+    pub fn is_monospace(&self) -> bool {
+        self.manager.is_monospace()
+    }
+
+    pub fn font_manager(&self) -> &FontManager {
+        &self.manager
+    }
+
+    /// Decodes an image from memory (using content-based format detection and EXIF orientation)
+    /// and renders it using `cfg`.
+    pub fn render_bytes(
+        &self,
+        image_bytes: &[u8],
+        cfg: &EngineRenderConfig,
+    ) -> Result<RenderOutput, String> {
+        let img = decode_image_bytes(image_bytes)?;
+        self.render(&img, cfg)
+    }
+
+    /// Renders a decoded image using `cfg`, reusing a cached immutable glyph library when available.
+    pub fn render(
+        &self,
+        img: &DynamicImage,
+        cfg: &EngineRenderConfig,
+    ) -> Result<RenderOutput, String> {
+        let (cached, cache_hit) = self.get_or_build_library(cfg)?;
+        let render_opts = effective_render_options(cfg);
+
+        match cached.as_ref() {
+            CachedLibrary::Mono { matcher, info } => {
+                let content = if cfg.html {
+                    render_mono_html(
+                        matcher,
+                        info.cell_width,
+                        info.cell_height,
+                        &self.font_data,
+                        img,
+                        &render_opts,
+                        &cfg.font_name,
+                        cfg.embed_font,
+                        cfg.size_pt,
+                    )
+                } else {
+                    render_mono_text(matcher, info.cell_width, info.cell_height, img, &render_opts)
+                };
+                Ok(RenderOutput {
+                    content,
+                    library: LibraryMetrics::Mono(info.clone()),
+                    proportional_stats: None,
+                    cache_hit,
+                })
+            }
+            CachedLibrary::Proportional { matcher, info } => {
+                let (content, stats) = if cfg.html {
+                    render_proportional_html(
+                        matcher,
+                        &self.font_data,
+                        img,
+                        &render_opts,
+                        &cfg.font_name,
+                        cfg.embed_font,
+                        cfg.size_pt,
+                    )
+                } else {
+                    render_proportional_text(matcher, img, &render_opts)
+                };
+                Ok(RenderOutput {
+                    content,
+                    library: LibraryMetrics::Proportional(info.clone()),
+                    proportional_stats: Some(stats),
+                    cache_hit,
+                })
+            }
+        }
+    }
+
+    /// Renders a single animation/video frame using optional temporal stabilization.
+    /// When `cfg.html == true`, `content` contains the inner `<pre>` HTML body for this frame.
+    pub fn render_frame(
+        &self,
+        img: &DynamicImage,
+        cfg: &EngineRenderConfig,
+        temporal: Option<&mut TemporalTracker>,
+        temporal_threshold: f32,
+    ) -> Result<RenderOutput, String> {
+        let (cached, cache_hit) = self.get_or_build_library(cfg)?;
+        let render_opts = effective_render_options(cfg);
+
+        match cached.as_ref() {
+            CachedLibrary::Mono { matcher, info } => {
+                let content = render_mono_frame_body(
+                    matcher,
+                    info.cell_width,
+                    info.cell_height,
+                    img,
+                    &render_opts,
+                    cfg.html,
+                    temporal,
+                    temporal_threshold,
+                );
+                Ok(RenderOutput {
+                    content,
+                    library: LibraryMetrics::Mono(info.clone()),
+                    proportional_stats: None,
+                    cache_hit,
+                })
+            }
+            CachedLibrary::Proportional { matcher, info } => {
+                let (content, stats) = render_proportional_frame_body(
+                    matcher,
+                    img,
+                    &render_opts,
+                    cfg.html,
+                    temporal,
+                    temporal_threshold,
+                );
+                Ok(RenderOutput {
+                    content,
+                    library: LibraryMetrics::Proportional(info.clone()),
+                    proportional_stats: Some(stats),
+                    cache_hit,
+                })
+            }
+        }
+    }
+
+    /// Decodes an animated GIF, APNG, or WebP and renders all frames with temporal anti-flicker stabilization.
+    pub fn render_animation_bytes(
+        &self,
+        anim_bytes: &[u8],
+        cfg: &EngineRenderConfig,
+        temporal_threshold: f32,
+        loop_anim: bool,
+        fps_override: Option<f32>,
+    ) -> Result<AnimationOutput, String> {
+        let decoded = decode_animation_frames(anim_bytes)?;
+        let (cached, _) = self.get_or_build_library(cfg)?;
+        let render_opts = effective_render_options(cfg);
+        let override_delay_ms = fps_override
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .map(|f| (1000.0 / f).round().clamp(10.0, 10_000.0) as u32);
+
+        let mut tracker = TemporalTracker::new();
+        let mut frames = Vec::with_capacity(decoded.len());
+
+        let library = match cached.as_ref() {
+            CachedLibrary::Mono { matcher, info } => {
+                for (img, delay_ms) in &decoded {
+                    let body = render_mono_frame_body(
+                        matcher,
+                        info.cell_width,
+                        info.cell_height,
+                        img,
+                        &render_opts,
+                        cfg.html,
+                        Some(&mut tracker),
+                        temporal_threshold,
+                    );
+                    frames.push(AnimationFrame {
+                        body,
+                        delay_ms: override_delay_ms.unwrap_or(*delay_ms),
+                    });
+                }
+                LibraryMetrics::Mono(info.clone())
+            }
+            CachedLibrary::Proportional { matcher, info } => {
+                for (img, delay_ms) in &decoded {
+                    let (body, _) = render_proportional_frame_body(
+                        matcher,
+                        img,
+                        &render_opts,
+                        cfg.html,
+                        Some(&mut tracker),
+                        temporal_threshold,
+                    );
+                    frames.push(AnimationFrame {
+                        body,
+                        delay_ms: override_delay_ms.unwrap_or(*delay_ms),
+                    });
+                }
+                LibraryMetrics::Proportional(info.clone())
+            }
+        };
+
+        let html_document = if cfg.html {
+            Some(format_animated_html(
+                &frames,
+                &self.font_data,
+                &cfg.font_name,
+                cfg.embed_font,
+                cfg.size_pt,
+                render_opts.invert,
+                cfg.layout,
+                loop_anim,
+            ))
+        } else {
+            None
+        };
+
+        Ok(AnimationOutput {
+            frames,
+            html_document,
+            library,
+            temporal: tracker.stats,
+        })
+    }
+
+    /// Alias for `render_animation_bytes` kept for backwards compatibility.
+    pub fn render_gif_bytes(
+        &self,
+        gif_bytes: &[u8],
+        cfg: &EngineRenderConfig,
+        temporal_threshold: f32,
+        loop_anim: bool,
+        fps_override: Option<f32>,
+    ) -> Result<AnimationOutput, String> {
+        self.render_animation_bytes(gif_bytes, cfg, temporal_threshold, loop_anim, fps_override)
+    }
+
+    fn get_or_build_library(
+        &self,
+        cfg: &EngineRenderConfig,
+    ) -> Result<(Arc<CachedLibrary>, bool), String> {
+        if cfg.render.cols == 0 {
+            return Err("cols must be > 0".to_string());
+        }
+
+        let (whitelist, blacklist) = resolve_filters(cfg)?;
+        let key = CacheKey {
+            layout: cfg.layout,
+            size_pt_bits: cfg.size_pt.to_bits(),
+            dpi_bits: cfg.dpi.to_bits(),
+            whitelist: whitelist.clone(),
+            blacklist: blacklist.clone(),
+        };
+
+        let cached_opt = {
+            let mut guard = self
+                .cache
+                .lock()
+                .map_err(|_| "internal engine cache lock poisoned".to_string())?;
+            if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+                let entry = guard.remove(pos);
+                let lib = Arc::clone(&entry.1);
+                guard.push(entry);
+                Some(lib)
+            } else {
+                None
+            }
+        };
+
+        match cached_opt {
+            Some(lib) => Ok((lib, true)),
+            None => {
+                let glyphs = self.manager.rasterize_filtered(
+                    cfg.size_pt,
+                    cfg.dpi,
+                    whitelist.as_deref(),
+                    blacklist.as_deref(),
+                )?;
+
+                let built = Arc::new(match cfg.layout {
+                    LayoutMode::Mono => {
+                        let mut matcher = CharacterMatcher::new((8, 16));
+                        let info = matcher.load_library(glyphs, None, None)?;
+                        CachedLibrary::Mono { matcher, info }
+                    }
+                    LayoutMode::Proportional => {
+                        let mut matcher = ProportionalMatcher::new();
+                        let info = matcher.load_library(
+                            &self.font_data,
+                            glyphs,
+                            cfg.size_pt,
+                            cfg.dpi,
+                            None,
+                            None,
+                        )?;
+                        CachedLibrary::Proportional { matcher, info }
+                    }
+                });
+
+                let mut guard = self
+                    .cache
+                    .lock()
+                    .map_err(|_| "internal engine cache lock poisoned".to_string())?;
+                if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+                    guard.remove(pos);
+                } else if guard.len() >= MAX_CACHE_ENTRIES {
+                    guard.remove(0);
+                }
+                guard.push((key, Arc::clone(&built)));
+                Ok((built, false))
+            }
+        }
+    }
+}
+
+fn effective_render_options(cfg: &EngineRenderConfig) -> RenderOptions {
+    let mut render_opts = cfg.render.clone();
+    if cfg.kern_threshold.is_finite() && cfg.kern_threshold >= 0.0 {
+        render_opts.kern_threshold = cfg.kern_threshold;
+    }
+    render_opts
+}
+
+/// Parses a layout mode name (`"mono"` or `"proportional"`).
+pub fn parse_layout_mode(name: &str) -> Result<LayoutMode, String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "mono" | "monospace" => Ok(LayoutMode::Mono),
+        "proportional" | "prop" => Ok(LayoutMode::Proportional),
+        other => Err(format!(
+            "unknown layout mode '{}': expected 'mono' or 'proportional'",
+            other
+        )),
+    }
+}
+
+/// Parses a color mode name (`"compensated"`, `"constant"`, or `"original"`).
+pub fn parse_color_mode(name: &str) -> Result<ColorMode, String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "compensated" => Ok(ColorMode::Compensated),
+        "constant" | "constant_value" => Ok(ColorMode::ConstantValue),
+        "original" => Ok(ColorMode::Original),
+        other => Err(format!(
+            "unknown color mode '{}': expected 'compensated', 'constant', or 'original'",
+            other
+        )),
+    }
+}
+
+fn resolve_filters(cfg: &EngineRenderConfig) -> Result<(Option<String>, Option<String>), String> {
+    let has_preset = cfg
+        .preset
+        .as_deref()
+        .is_some_and(|p| !p.is_empty() && !p.eq_ignore_ascii_case("all"));
+    let has_whitelist = cfg.whitelist.as_deref().is_some_and(|w| !w.is_empty());
+
+    if has_preset && has_whitelist {
+        return Err("cannot specify both preset and whitelist simultaneously".to_string());
+    }
+
+    let whitelist = if has_preset {
+        let p = cfg.preset.as_deref().unwrap_or("");
+        match resolve_preset(p) {
+            Some(chars) => Some(chars),
+            None => return Err(format!("unknown preset '{}'", p)),
+        }
+    } else {
+        cfg.whitelist.clone()
+    };
+
+    let mut blacklist = cfg.blacklist.clone().unwrap_or_default();
+    if !cfg.allow_blocks {
+        blacklist.push_str(DEFAULT_BLOCK_BLACKLIST);
+    }
+    let blacklist_opt = if blacklist.is_empty() {
+        None
+    } else {
+        Some(blacklist)
+    };
+    Ok((whitelist, blacklist_opt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_layout_and_color_modes() {
+        assert_eq!(parse_layout_mode("mono").unwrap(), LayoutMode::Mono);
+        assert_eq!(
+            parse_layout_mode("proportional").unwrap(),
+            LayoutMode::Proportional
+        );
+        assert!(parse_layout_mode("invalid").is_err());
+
+        assert_eq!(
+            parse_color_mode("compensated").unwrap(),
+            ColorMode::Compensated
+        );
+        assert_eq!(
+            parse_color_mode("constant").unwrap(),
+            ColorMode::ConstantValue
+        );
+        assert_eq!(parse_color_mode("original").unwrap(), ColorMode::Original);
+        assert!(parse_color_mode("invalid").is_err());
+    }
+
+    #[test]
+    fn rejects_simultaneous_preset_and_whitelist() {
+        let cfg = EngineRenderConfig {
+            preset: Some("ascii".to_string()),
+            whitelist: Some("abc".to_string()),
+            ..Default::default()
+        };
+        assert!(resolve_filters(&cfg).is_err());
+    }
+
+    #[test]
+    fn engine_cache_hits_and_supports_concurrent_rendering() {
+        let candidate_fonts = [
+            "C:\\Windows\\Fonts\\arial.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+        ];
+        let font_bytes = match candidate_fonts.iter().find_map(|p| std::fs::read(p).ok()) {
+            Some(bytes) => bytes,
+            None => return, // Skip if no system font is available in CI container
+        };
+
+        let engine = Arc::new(Engine::new(font_bytes).unwrap());
+        let img = Arc::new(DynamicImage::ImageRgb8(image::ImageBuffer::from_pixel(
+            32,
+            32,
+            image::Rgb([180, 120, 90]),
+        )));
+        let cfg = EngineRenderConfig {
+            layout: LayoutMode::Proportional,
+            preset: Some("simple".to_string()),
+            render: RenderOptions {
+                cols: 12,
+                top_k: 3,
+                temp: 0.0,
+                seed: Some(7),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let first = engine.render(&img, &cfg).unwrap();
+        assert!(!first.cache_hit);
+        assert!(!first.content.is_empty());
+
+        let second = engine.render(&img, &cfg).unwrap();
+        assert!(second.cache_hit);
+        assert_eq!(first.content, second.content);
+
+        // Verify lock-free concurrent rendering across multiple threads
+        let handles: Vec<_> = (0..3)
+            .map(|_| {
+                let eng = Arc::clone(&engine);
+                let im = Arc::clone(&img);
+                let c = cfg.clone();
+                std::thread::spawn(move || eng.render(&im, &c).unwrap())
+            })
+            .collect();
+        for h in handles {
+            let out = h.join().unwrap();
+            assert!(out.cache_hit);
+            assert_eq!(out.content, first.content);
+        }
+    }
+
+    #[test]
+    fn gif_animation_reuses_static_cells_and_exports_html() {
+        let candidate_fonts = [
+            "C:\\Windows\\Fonts\\consola.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/System/Library/Fonts/Menlo.ttc",
+        ];
+        let font_bytes = match candidate_fonts.iter().find_map(|p| std::fs::read(p).ok()) {
+            Some(bytes) => bytes,
+            None => return,
+        };
+
+        let mut gif_bytes = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
+            let frame_a = image::RgbaImage::from_pixel(24, 24, image::Rgba([140, 140, 140, 255]));
+            let frame_b = frame_a.clone();
+            enc.encode_frame(image::Frame::from_parts(
+                frame_a,
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(80, 1),
+            ))
+            .unwrap();
+            enc.encode_frame(image::Frame::from_parts(
+                frame_b,
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(80, 1),
+            ))
+            .unwrap();
+        }
+
+        let engine = Engine::new(font_bytes).unwrap();
+        let cfg = EngineRenderConfig {
+            preset: Some("simple".to_string()),
+            html: true,
+            embed_font: false,
+            render: RenderOptions {
+                cols: 12,
+                temp: 0.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let out = engine
+            .render_gif_bytes(&gif_bytes, &cfg, 0.03, true, None)
+            .unwrap();
+        assert_eq!(out.frames.len(), 2);
+        // Second identical frame should reuse 100% of cells -> overall reuse ratio == 50%
+        assert!(out.temporal.reused_units > 0);
+        assert!((out.temporal.reuse_ratio() - 0.5).abs() < 1e-4);
+        let html = out.html_document.unwrap();
+        assert!(html.contains("const frames = ["));
+        assert!(html.contains("const delays = [80,80];"));
+
+        let out_fps = engine
+            .render_gif_bytes(&gif_bytes, &cfg, 0.03, true, Some(20.0))
+            .unwrap();
+        assert!(out_fps
+            .html_document
+            .unwrap()
+            .contains("const delays = [50,50];"));
+    }
+}

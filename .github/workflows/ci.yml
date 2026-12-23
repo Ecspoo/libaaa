@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy
+        run: cargo clippy --workspace -- -D warnings
+
+  test:
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test libaaa-core (serial)
+        run: cargo test -p libaaa-core
+      - name: Test libaaa-core (parallel)
+        run: cargo test -p libaaa-core --features parallel
+      - name: Test libaaa-ffi
+        run: cargo test -p libaaa-ffi
+      - name: Release build CLI and FFI
+        run: cargo build --release -p libaaa-cli -p libaaa-ffi
+
+  wasm:
+    name: Build WASM (wasm32-unknown-unknown)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Build libaaa-wasm
+        run: cargo build --release -p libaaa-wasm --target wasm32-unknown-unknown
+
+  python:
+    name: Build Python extension
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build libaaa-python
+        run: cargo build --release -p libaaa-python
