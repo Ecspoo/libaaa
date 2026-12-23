@@ -116,6 +116,37 @@ pub fn decode_animation_frames(bytes: &[u8]) -> Result<Vec<(DynamicImage, u32)>,
     }
 }
 
+/// Decodes all composited RGBA frames of an animation for frame-synchronized preview overlays,
+/// optionally downscaling frames whose longer edge exceeds `max_dim` (0 disables downscaling).
+pub fn decode_animation_rgba_frames(
+    bytes: &[u8],
+    max_dim: u32,
+) -> Result<(u32, u32, Vec<Vec<u8>>), String> {
+    let decoded = decode_animation_frames(bytes)?;
+    let (orig_w, orig_h) = (decoded[0].0.width(), decoded[0].0.height());
+    let (target_w, target_h) = if max_dim > 0 && (orig_w > max_dim || orig_h > max_dim) {
+        let scale = max_dim as f32 / orig_w.max(orig_h) as f32;
+        (
+            ((orig_w as f32 * scale).round() as u32).max(1),
+            ((orig_h as f32 * scale).round() as u32).max(1),
+        )
+    } else {
+        (orig_w, orig_h)
+    };
+
+    let mut out = Vec::with_capacity(decoded.len());
+    for (img, _) in decoded {
+        let rgba = if img.width() != target_w || img.height() != target_h {
+            img.resize_exact(target_w, target_h, image::imageops::FilterType::Triangle)
+                .to_rgba8()
+        } else {
+            img.to_rgba8()
+        };
+        out.push(rgba.into_raw());
+    }
+    Ok((target_w, target_h, out))
+}
+
 /// Decodes all composited RGBA frames and their millisecond delays from an animated GIF byte slice.
 pub fn decode_gif_frames(gif_bytes: &[u8]) -> Result<Vec<(DynamicImage, u32)>, String> {
     let decoder = GifDecoder::new(Cursor::new(gif_bytes))

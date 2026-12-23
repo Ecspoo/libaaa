@@ -7,6 +7,7 @@ use image::{imageops::FilterType, DynamicImage, GenericImageView, GrayImage, Rgb
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 use std::borrow::Cow;
+use std::fmt::Write as _;
 
 /// Layout mode controlling how glyphs are arranged across each row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -85,7 +86,27 @@ pub fn render_mono_text(
     img: &DynamicImage,
     opts: &RenderOptions,
 ) -> String {
-    let grid = render_mono_grid(matcher, cell_width, cell_height, img, opts, None, 0.0);
+    render_mono_text_with_progress(matcher, cell_width, cell_height, img, opts, None)
+}
+
+pub(crate) fn render_mono_text_with_progress(
+    matcher: &CharacterMatcher,
+    cell_width: u32,
+    cell_height: u32,
+    img: &DynamicImage,
+    opts: &RenderOptions,
+    on_progress: Option<&mut dyn FnMut(f32)>,
+) -> String {
+    let grid = render_mono_grid(
+        matcher,
+        cell_width,
+        cell_height,
+        img,
+        opts,
+        None,
+        0.0,
+        on_progress,
+    );
     format_text(&grid, opts.use_color)
 }
 
@@ -101,6 +122,7 @@ pub(crate) fn render_mono_frame_body(
     html: bool,
     temporal: Option<&mut TemporalTracker>,
     temporal_threshold: f32,
+    on_progress: Option<&mut dyn FnMut(f32)>,
 ) -> String {
     let grid = render_mono_grid(
         matcher,
@@ -110,6 +132,7 @@ pub(crate) fn render_mono_frame_body(
         opts,
         temporal,
         temporal_threshold,
+        on_progress,
     );
     if html {
         format_html_body(&grid, opts.use_color)
@@ -131,7 +154,43 @@ pub fn render_mono_html(
     embed: bool,
     font_size_pt: f32,
 ) -> String {
-    let grid = render_mono_grid(matcher, cell_width, cell_height, img, opts, None, 0.0);
+    render_mono_html_with_progress(
+        matcher,
+        cell_width,
+        cell_height,
+        font_data,
+        img,
+        opts,
+        font_family,
+        embed,
+        font_size_pt,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_mono_html_with_progress(
+    matcher: &CharacterMatcher,
+    cell_width: u32,
+    cell_height: u32,
+    font_data: &[u8],
+    img: &DynamicImage,
+    opts: &RenderOptions,
+    font_family: &str,
+    embed: bool,
+    font_size_pt: f32,
+    on_progress: Option<&mut dyn FnMut(f32)>,
+) -> String {
+    let grid = render_mono_grid(
+        matcher,
+        cell_width,
+        cell_height,
+        img,
+        opts,
+        None,
+        0.0,
+        on_progress,
+    );
     format_html(
         &grid,
         opts,
@@ -149,7 +208,16 @@ pub fn render_proportional_text(
     img: &DynamicImage,
     opts: &RenderOptions,
 ) -> (String, ProportionalRenderStats) {
-    let (grid, stats) = render_proportional_grid(matcher, img, opts, None, 0.0);
+    render_proportional_text_with_progress(matcher, img, opts, None)
+}
+
+pub(crate) fn render_proportional_text_with_progress(
+    matcher: &ProportionalMatcher,
+    img: &DynamicImage,
+    opts: &RenderOptions,
+    on_progress: Option<&mut dyn FnMut(f32)>,
+) -> (String, ProportionalRenderStats) {
+    let (grid, stats) = render_proportional_grid(matcher, img, opts, None, 0.0, on_progress);
     (format_text(&grid, opts.use_color), stats)
 }
 
@@ -162,9 +230,10 @@ pub(crate) fn render_proportional_frame_body(
     html: bool,
     temporal: Option<&mut TemporalTracker>,
     temporal_threshold: f32,
+    on_progress: Option<&mut dyn FnMut(f32)>,
 ) -> (String, ProportionalRenderStats) {
     let (grid, stats) =
-        render_proportional_grid(matcher, img, opts, temporal, temporal_threshold);
+        render_proportional_grid(matcher, img, opts, temporal, temporal_threshold, on_progress);
     let body = if html {
         format_html_body(&grid, opts.use_color)
     } else {
@@ -183,7 +252,30 @@ pub fn render_proportional_html(
     embed: bool,
     font_size_pt: f32,
 ) -> (String, ProportionalRenderStats) {
-    let (grid, stats) = render_proportional_grid(matcher, img, opts, None, 0.0);
+    render_proportional_html_with_progress(
+        matcher,
+        font_data,
+        img,
+        opts,
+        font_family,
+        embed,
+        font_size_pt,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_proportional_html_with_progress(
+    matcher: &ProportionalMatcher,
+    font_data: &[u8],
+    img: &DynamicImage,
+    opts: &RenderOptions,
+    font_family: &str,
+    embed: bool,
+    font_size_pt: f32,
+    on_progress: Option<&mut dyn FnMut(f32)>,
+) -> (String, ProportionalRenderStats) {
+    let (grid, stats) = render_proportional_grid(matcher, img, opts, None, 0.0, on_progress);
     let html = format_html(
         &grid,
         opts,
@@ -339,6 +431,7 @@ impl ProportionalGenerator {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_mono_grid(
     matcher: &CharacterMatcher,
     cell_width: u32,
@@ -347,6 +440,7 @@ fn render_mono_grid(
     opts: &RenderOptions,
     mut temporal: Option<&mut TemporalTracker>,
     temporal_threshold: f32,
+    mut on_progress: Option<&mut dyn FnMut(f32)>,
 ) -> Vec<Vec<RenderedCell>> {
     let (img_width, img_height) = img.dimensions();
     if opts.cols == 0 || img_width == 0 || img_height == 0 || cell_width == 0 || cell_height == 0 {
@@ -363,7 +457,12 @@ fn render_mono_grid(
     let total_w = opts.cols * grid_w;
     let total_h = rows * grid_h;
     let source_img = flatten_alpha_if_needed(img, opts.invert);
-    let resized_img = source_img.resize_exact(total_w, total_h, FilterType::Lanczos3);
+    let filter = if total_w > img_width || total_h > img_height {
+        FilterType::Triangle
+    } else {
+        FilterType::Lanczos3
+    };
+    let resized_img = source_img.resize_exact(total_w, total_h, filter);
 
     let mut luma_img = resized_img.to_luma8();
     preprocess_matching_luma(&mut luma_img, opts.invert, opts.gamma, opts.sharpen);
@@ -405,6 +504,15 @@ fn render_mono_grid(
         Vec::new()
     };
 
+    if !can_reuse_prev {
+        if let Some(ref mut tr) = temporal {
+            tr.luma_w = total_w;
+            tr.luma_h = total_h;
+            tr.prev_luma.clear();
+            tr.prev_luma.extend_from_slice(luma_raw);
+        }
+    }
+
     for y in 0..rows_usize {
         let mut row_cells: Vec<RenderedCell> = Vec::with_capacity(cols_usize);
         let base_y = y * grid_h as usize;
@@ -429,6 +537,17 @@ fn render_mono_grid(
                     if mad < t_thresh {
                         tr.stats.reused_units += 1;
                         reused = Some(tr.prev_mono_cells[cell_idx]);
+                    } else {
+                        // Only update reference luma when this cell actually re-renders
+                        copy_luma_region(
+                            &mut tr.prev_luma,
+                            luma_raw,
+                            luma_stride,
+                            base_x,
+                            base_y,
+                            grid_w as usize,
+                            grid_h as usize,
+                        );
                     }
                 }
             } else if let Some(ref mut tr) = temporal {
@@ -520,13 +639,12 @@ fn render_mono_grid(
             });
         }
         grid.push(row_cells);
+        if let Some(cb) = on_progress.as_deref_mut() {
+            cb((y + 1) as f32 / rows_usize as f32);
+        }
     }
 
     if let Some(tr) = temporal {
-        tr.luma_w = total_w;
-        tr.luma_h = total_h;
-        tr.prev_luma.clear();
-        tr.prev_luma.extend_from_slice(luma_raw);
         tr.mono_cols = cols_usize;
         tr.mono_rows = rows_usize;
         tr.prev_mono_cells = next_mono_cells;
@@ -541,6 +659,7 @@ fn render_proportional_grid(
     opts: &RenderOptions,
     mut temporal: Option<&mut TemporalTracker>,
     temporal_threshold: f32,
+    mut on_progress: Option<&mut dyn FnMut(f32)>,
 ) -> (Vec<Vec<RenderedCell>>, ProportionalRenderStats) {
     let (img_width, img_height) = img.dimensions();
     if opts.cols == 0
@@ -565,7 +684,12 @@ fn render_proportional_grid(
 
     let total_h = rows * cell_h;
     let source_img = flatten_alpha_if_needed(img, opts.invert);
-    let resized_img = source_img.resize_exact(target_w_u32, total_h, FilterType::Lanczos3);
+    let filter = if target_w_u32 > img_width || total_h > img_height {
+        FilterType::Triangle
+    } else {
+        FilterType::Lanczos3
+    };
+    let resized_img = source_img.resize_exact(target_w_u32, total_h, filter);
     let mut luma_img = resized_img.to_luma8();
     preprocess_matching_luma(&mut luma_img, opts.invert, opts.gamma, opts.sharpen);
     let luma_raw = luma_img.as_raw();
@@ -605,6 +729,16 @@ fn render_proportional_grid(
         Vec::new()
     };
 
+    if !can_reuse_prev {
+        if let Some(ref mut tr) = temporal {
+            tr.luma_w = target_w_u32;
+            tr.luma_h = total_h;
+            tr.prev_luma.clear();
+            tr.prev_luma.extend_from_slice(luma_raw);
+        }
+    }
+
+    let prop_block_w = matcher.avg_advance_width.round().max(4.0) as usize;
     let mut total_chars = 0usize;
     let mut min_row_w = f32::INFINITY;
     let mut max_row_w = 0.0f32;
@@ -618,18 +752,29 @@ fn render_proportional_grid(
         if can_reuse_prev {
             if let Some(ref mut tr) = temporal {
                 tr.stats.total_units += 1;
-                let mad = region_luma_mad(
+                let changed = row_exceeds_block_luma_mad(
                     luma_raw,
                     &tr.prev_luma,
                     luma_stride,
-                    0,
                     base_y,
-                    luma_stride,
                     cell_h as usize,
+                    prop_block_w,
+                    t_thresh,
                 );
-                if mad < t_thresh {
+                if !changed {
                     tr.stats.reused_units += 1;
                     reused_row = Some(tr.prev_prop_rows[row_idx].clone());
+                } else {
+                    // Only update reference luma for rows that actually re-render
+                    copy_luma_region(
+                        &mut tr.prev_luma,
+                        luma_raw,
+                        luma_stride,
+                        0,
+                        base_y,
+                        luma_stride,
+                        cell_h as usize,
+                    );
                 }
             }
         } else if let Some(ref mut tr) = temporal {
@@ -729,13 +874,12 @@ fn render_proportional_grid(
         min_row_w = min_row_w.min(row_end_x);
         max_row_w = max_row_w.max(row_end_x);
         grid.push(row_cells);
+        if let Some(cb) = on_progress.as_deref_mut() {
+            cb((y + 1) as f32 / rows as f32);
+        }
     }
 
     if let Some(tr) = temporal {
-        tr.luma_w = target_w_u32;
-        tr.luma_h = total_h;
-        tr.prev_luma.clear();
-        tr.prev_luma.extend_from_slice(luma_raw);
         tr.prop_rows = rows as usize;
         tr.prev_prop_rows = next_prop_rows;
     }
@@ -810,6 +954,47 @@ fn region_luma_mad(
     sum as f32 / ((w * h) as f32 * 255.0)
 }
 
+/// Checks whether any cell-sized horizontal block across a proportional row changed by at least
+/// `threshold`, preventing localized moving objects from being diluted by wide static margins.
+fn row_exceeds_block_luma_mad(
+    cur: &[u8],
+    prev: &[u8],
+    stride: usize,
+    y0: usize,
+    h: usize,
+    block_w: usize,
+    threshold: f32,
+) -> bool {
+    if stride == 0 || h == 0 {
+        return false;
+    }
+    let step = block_w.max(1);
+    let mut x = 0usize;
+    while x < stride {
+        let w = step.min(stride - x);
+        if region_luma_mad(cur, prev, stride, x, y0, w, h) >= threshold {
+            return true;
+        }
+        x += w;
+    }
+    false
+}
+
+fn copy_luma_region(
+    dst: &mut [u8],
+    src: &[u8],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+) {
+    for dy in 0..h {
+        let off = (y0 + dy) * stride + x0;
+        dst[off..off + w].copy_from_slice(&src[off..off + w]);
+    }
+}
+
 fn preprocess_matching_luma(img: &mut GrayImage, invert: bool, gamma: f32, sharpen: f32) {
     let gamma = sanitize_gamma(gamma);
     let apply_gamma = (gamma - 1.0).abs() > 1e-4;
@@ -861,22 +1046,27 @@ fn sample_tile_linear_rgb(rgb: &RgbImage, x0: u32, y0: u32, w: u32, h: u32) -> (
     let mut r_sum = 0.0f32;
     let mut g_sum = 0.0f32;
     let mut b_sum = 0.0f32;
-    let mut count = 0u32;
 
-    let max_x = (x0 + w).min(rgb.width());
-    let max_y = (y0 + h).min(rgb.height());
+    let img_w = rgb.width() as usize;
+    let max_x = (x0 + w).min(rgb.width()) as usize;
+    let max_y = (y0 + h).min(rgb.height()) as usize;
+    let x0_u = x0 as usize;
+    let y0_u = y0 as usize;
+    if x0_u >= max_x || y0_u >= max_y {
+        return (0, 0, 0);
+    }
 
-    for py in y0..max_y {
-        for px in x0..max_x {
-            let p = rgb.get_pixel(px, py);
-            r_sum += srgb_to_linear(p[0]);
-            g_sum += srgb_to_linear(p[1]);
-            b_sum += srgb_to_linear(p[2]);
-            count += 1;
+    let raw = rgb.as_raw();
+    for py in y0_u..max_y {
+        let row = &raw[(py * img_w + x0_u) * 3..(py * img_w + max_x) * 3];
+        for px in row.as_chunks::<3>().0 {
+            r_sum += srgb_to_linear(px[0]);
+            g_sum += srgb_to_linear(px[1]);
+            b_sum += srgb_to_linear(px[2]);
         }
     }
 
-    let denom = count.max(1) as f32;
+    let denom = ((max_x - x0_u) * (max_y - y0_u)).max(1) as f32;
     (
         linear_to_srgb(r_sum / denom),
         linear_to_srgb(g_sum / denom),
@@ -929,12 +1119,18 @@ fn format_text(grid: &[Vec<RenderedCell>], use_color: bool) -> String {
 }
 
 fn format_html_body(grid: &[Vec<RenderedCell>], use_color: bool) -> String {
-    let mut body_content = String::new();
+    let approx_cells: usize = grid.iter().map(Vec::len).sum();
+    let cap = if use_color {
+        approx_cells * 28
+    } else {
+        approx_cells + grid.len()
+    };
+    let mut body_content = String::with_capacity(cap);
 
     for row in grid {
         if !use_color {
             for cell in row {
-                body_content.push_str(&escape_html_char(cell.ch));
+                push_escaped_html_char(&mut body_content, cell.ch);
             }
             body_content.push('\n');
             continue;
@@ -943,9 +1139,8 @@ fn format_html_body(grid: &[Vec<RenderedCell>], use_color: bool) -> String {
         // Merge adjacent characters sharing the exact same RGB color into a single <span>.
         let mut active_color: Option<(u8, u8, u8)> = None;
         for cell in row {
-            let escaped = escape_html_char(cell.ch);
             if cell.ch == ' ' || cell.ch == '\u{3000}' {
-                body_content.push_str(&escaped);
+                body_content.push(cell.ch);
                 continue;
             }
             let c = (cell.r, cell.g, cell.b);
@@ -953,13 +1148,14 @@ fn format_html_body(grid: &[Vec<RenderedCell>], use_color: bool) -> String {
                 if active_color.is_some() {
                     body_content.push_str("</span>");
                 }
-                body_content.push_str(&format!(
+                let _ = write!(
+                    body_content,
                     r#"<span style="color:#{:02x}{:02x}{:02x}">"#,
                     c.0, c.1, c.2
-                ));
+                );
                 active_color = Some(c);
             }
-            body_content.push_str(&escaped);
+            push_escaped_html_char(&mut body_content, cell.ch);
         }
         if active_color.is_some() {
             body_content.push_str("</span>");
@@ -1034,14 +1230,15 @@ fn format_html(
     )
 }
 
-fn escape_html_char(c: char) -> String {
+#[inline]
+fn push_escaped_html_char(out: &mut String, c: char) {
     match c {
-        '&' => "&amp;".to_string(),
-        '<' => "&lt;".to_string(),
-        '>' => "&gt;".to_string(),
-        '"' => "&quot;".to_string(),
-        '\'' => "&#39;".to_string(),
-        _ => c.to_string(),
+        '&' => out.push_str("&amp;"),
+        '<' => out.push_str("&lt;"),
+        '>' => out.push_str("&gt;"),
+        '"' => out.push_str("&quot;"),
+        '\'' => out.push_str("&#39;"),
+        _ => out.push(c),
     }
 }
 
@@ -1207,5 +1404,118 @@ mod tests {
         assert_eq!(light.get_pixel(3, 1).0, [255, 255, 255]);
         assert!((light.get_pixel(0, 0).0[0] as i32 - 227).abs() <= 1);
         assert!((light.get_pixel(0, 0).0[1] as i32 - 127).abs() <= 1);
+    }
+
+    #[test]
+    fn proportional_temporal_does_not_tear_on_localized_motion() {
+        let glyphs = vec![
+            RasterizedGlyph {
+                character: ' ',
+                width: 6,
+                height: 16,
+                advance_width: 6.0,
+                bitmap: vec![0; 96],
+            },
+            RasterizedGlyph {
+                character: '@',
+                width: 10,
+                height: 16,
+                advance_width: 10.0,
+                bitmap: vec![120; 160],
+            },
+        ];
+        let mut matcher = ProportionalMatcher::new();
+        matcher
+            .load_library_with_rules(glyphs, ShapingRules::default())
+            .unwrap();
+
+        // Wide frame (320x32 -> 2 rows of 16px). Frame 1 is black; Frame 2 adds a small 16px bright
+        // spot in row 0 only (5% of row width -> row-wide MAD would be ~0.05 or less, while local
+        // block MAD is 1.0). Row 0 MUST re-render; row 1 MUST be reused.
+        let frame0 = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(320, 32, Rgb([0, 0, 0])));
+        let mut frame1_buf = ImageBuffer::from_pixel(320, 32, Rgb([0, 0, 0]));
+        for y in 0..16 {
+            for x in 150..160 {
+                frame1_buf.put_pixel(x, y, Rgb([255, 255, 255]));
+            }
+        }
+        let frame1 = DynamicImage::ImageRgb8(frame1_buf);
+        let opts = RenderOptions {
+            cols: 40,
+            temp: 0.0,
+            dither: 0.0,
+            sharpen: 0.0,
+            seed: Some(1),
+            ..Default::default()
+        };
+
+        let mut tracker = TemporalTracker::new();
+        let (body0, _) =
+            render_proportional_frame_body(&matcher, &frame0, &opts, false, Some(&mut tracker), 0.03, None);
+        let (body1, _) =
+            render_proportional_frame_body(&matcher, &frame1, &opts, false, Some(&mut tracker), 0.03, None);
+
+        assert!(!body0.contains('@'));
+        assert!(
+            body1.lines().next().unwrap_or("").contains('@'),
+            "localized moving object in row 0 must trigger re-render"
+        );
+        // 2 rows in frame0 (0 reused) + 2 rows in frame1 (only row 1 reused) -> 1 reused of 4
+        assert_eq!(tracker.stats.total_units, 4);
+        assert_eq!(tracker.stats.reused_units, 1);
+    }
+
+    #[test]
+    fn temporal_tracker_prevents_slow_drift_ghosting() {
+        let glyphs = vec![
+            RasterizedGlyph {
+                character: ' ',
+                width: 8,
+                height: 16,
+                advance_width: 8.0,
+                bitmap: vec![0; 128],
+            },
+            RasterizedGlyph {
+                character: '@',
+                width: 8,
+                height: 16,
+                advance_width: 8.0,
+                bitmap: vec![120; 128],
+            },
+        ];
+        let mut matcher = CharacterMatcher::new((8, 16));
+        matcher.load_library(glyphs, None, None).unwrap();
+        let opts = RenderOptions {
+            cols: 4,
+            temp: 0.0,
+            dither: 0.0,
+            sharpen: 0.0,
+            seed: Some(1),
+            ..Default::default()
+        };
+
+        // Increase brightness by +4/255 (~0.0157 < 0.03 threshold) each frame across 50 frames.
+        // Without selective reference luma updates, the canvas would stay frozen on ' ' forever.
+        let mut tracker = TemporalTracker::new();
+        let mut last = String::new();
+        for step in 0..=50u8 {
+            let v = step.saturating_mul(4);
+            let img = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(32, 32, Rgb([v, v, v])));
+            last = render_mono_frame_body(
+                &matcher,
+                8,
+                16,
+                &img,
+                &opts,
+                false,
+                Some(&mut tracker),
+                0.03,
+                None,
+            );
+        }
+        assert!(
+            last.contains('@'),
+            "slow brightness drift must eventually re-render instead of staying frozen"
+        );
     }
 }

@@ -5,9 +5,9 @@ use crate::color::ColorMode;
 use crate::decode::decode_image_bytes;
 use crate::font::FontManager;
 use crate::generator::{
-    render_mono_frame_body, render_mono_html, render_mono_text, render_proportional_frame_body,
-    render_proportional_html, render_proportional_text, LayoutMode, ProportionalRenderStats,
-    RenderOptions,
+    render_mono_frame_body, render_mono_html_with_progress, render_mono_text_with_progress,
+    render_proportional_frame_body, render_proportional_html_with_progress,
+    render_proportional_text_with_progress, LayoutMode, ProportionalRenderStats, RenderOptions,
 };
 use crate::matcher::{
     CharacterMatcher, LibraryInfo, ProportionalLibraryInfo, ProportionalMatcher,
@@ -137,8 +137,24 @@ impl Engine {
         image_bytes: &[u8],
         cfg: &EngineRenderConfig,
     ) -> Result<RenderOutput, String> {
+        self.render_bytes_with_progress(image_bytes, cfg, None)
+    }
+
+    /// Decodes an image from memory and renders it while reporting real progress in `[0.0, 1.0]`.
+    pub fn render_bytes_with_progress(
+        &self,
+        image_bytes: &[u8],
+        cfg: &EngineRenderConfig,
+        mut on_progress: Option<&mut dyn FnMut(f32)>,
+    ) -> Result<RenderOutput, String> {
+        if let Some(cb) = on_progress.as_deref_mut() {
+            cb(0.0);
+        }
         let img = decode_image_bytes(image_bytes)?;
-        self.render(&img, cfg)
+        if let Some(cb) = on_progress.as_deref_mut() {
+            cb(0.04);
+        }
+        self.render_with_progress(&img, cfg, on_progress)
     }
 
     /// Renders a decoded image using `cfg`, reusing a cached immutable glyph library when available.
@@ -147,13 +163,40 @@ impl Engine {
         img: &DynamicImage,
         cfg: &EngineRenderConfig,
     ) -> Result<RenderOutput, String> {
+        self.render_with_progress(img, cfg, None)
+    }
+
+    /// Renders a decoded image while reporting real progress in `[0.0, 1.0]`.
+    pub fn render_with_progress(
+        &self,
+        img: &DynamicImage,
+        cfg: &EngineRenderConfig,
+        mut on_progress: Option<&mut dyn FnMut(f32)>,
+    ) -> Result<RenderOutput, String> {
         let (cached, cache_hit) = self.get_or_build_library(cfg)?;
+        let base_p = if cache_hit { 0.06f32 } else { 0.18f32 };
+        if let Some(cb) = on_progress.as_deref_mut() {
+            cb(base_p);
+        }
         let render_opts = effective_render_options(cfg);
+        let span = 1.0 - base_p;
+
+        let has_cb = on_progress.is_some();
+        let mut mapped_cb = |row_p: f32| {
+            if let Some(cb) = on_progress.as_deref_mut() {
+                cb((base_p + span * row_p).clamp(0.0, 1.0));
+            }
+        };
+        let row_progress: Option<&mut dyn FnMut(f32)> = if has_cb {
+            Some(&mut mapped_cb)
+        } else {
+            None
+        };
 
         match cached.as_ref() {
             CachedLibrary::Mono { matcher, info } => {
                 let content = if cfg.html {
-                    render_mono_html(
+                    render_mono_html_with_progress(
                         matcher,
                         info.cell_width,
                         info.cell_height,
@@ -163,9 +206,17 @@ impl Engine {
                         &cfg.font_name,
                         cfg.embed_font,
                         cfg.size_pt,
+                        row_progress,
                     )
                 } else {
-                    render_mono_text(matcher, info.cell_width, info.cell_height, img, &render_opts)
+                    render_mono_text_with_progress(
+                        matcher,
+                        info.cell_width,
+                        info.cell_height,
+                        img,
+                        &render_opts,
+                        row_progress,
+                    )
                 };
                 Ok(RenderOutput {
                     content,
@@ -176,7 +227,7 @@ impl Engine {
             }
             CachedLibrary::Proportional { matcher, info } => {
                 let (content, stats) = if cfg.html {
-                    render_proportional_html(
+                    render_proportional_html_with_progress(
                         matcher,
                         &self.font_data,
                         img,
@@ -184,9 +235,10 @@ impl Engine {
                         &cfg.font_name,
                         cfg.embed_font,
                         cfg.size_pt,
+                        row_progress,
                     )
                 } else {
-                    render_proportional_text(matcher, img, &render_opts)
+                    render_proportional_text_with_progress(matcher, img, &render_opts, row_progress)
                 };
                 Ok(RenderOutput {
                     content,
@@ -221,6 +273,7 @@ impl Engine {
                     cfg.html,
                     temporal,
                     temporal_threshold,
+                    None,
                 );
                 Ok(RenderOutput {
                     content,
@@ -237,6 +290,7 @@ impl Engine {
                     cfg.html,
                     temporal,
                     temporal_threshold,
+                    None,
                 );
                 Ok(RenderOutput {
                     content,
@@ -257,19 +311,55 @@ impl Engine {
         loop_anim: bool,
         fps_override: Option<f32>,
     ) -> Result<AnimationOutput, String> {
+        self.render_animation_bytes_with_progress(
+            anim_bytes,
+            cfg,
+            temporal_threshold,
+            loop_anim,
+            fps_override,
+            None,
+        )
+    }
+
+    /// Decodes an animated GIF, APNG, or WebP and renders all frames while reporting real progress in `[0.0, 1.0]`.
+    pub fn render_animation_bytes_with_progress(
+        &self,
+        anim_bytes: &[u8],
+        cfg: &EngineRenderConfig,
+        temporal_threshold: f32,
+        loop_anim: bool,
+        fps_override: Option<f32>,
+        mut on_progress: Option<&mut dyn FnMut(f32)>,
+    ) -> Result<AnimationOutput, String> {
+        if let Some(cb) = on_progress.as_deref_mut() {
+            cb(0.0);
+        }
         let decoded = decode_animation_frames(anim_bytes)?;
         let (cached, _) = self.get_or_build_library(cfg)?;
+        let base_p = 0.05f32;
+        if let Some(cb) = on_progress.as_deref_mut() {
+            cb(base_p);
+        }
         let render_opts = effective_render_options(cfg);
         let override_delay_ms = fps_override
             .filter(|f| f.is_finite() && *f > 0.0)
             .map(|f| (1000.0 / f).round().clamp(10.0, 10_000.0) as u32);
 
         let mut tracker = TemporalTracker::new();
+        let total_frames = decoded.len().max(1) as f32;
         let mut frames = Vec::with_capacity(decoded.len());
 
         let library = match cached.as_ref() {
             CachedLibrary::Mono { matcher, info } => {
-                for (img, delay_ms) in &decoded {
+                for (f_idx, (img, delay_ms)) in decoded.iter().enumerate() {
+                    let has_cb = on_progress.is_some();
+                    let mut frame_cb = |row_p: f32| {
+                        if let Some(cb) = on_progress.as_deref_mut() {
+                            let overall =
+                                base_p + (1.0 - base_p) * ((f_idx as f32 + row_p) / total_frames);
+                            cb(overall.clamp(0.0, 1.0));
+                        }
+                    };
                     let body = render_mono_frame_body(
                         matcher,
                         info.cell_width,
@@ -279,6 +369,7 @@ impl Engine {
                         cfg.html,
                         Some(&mut tracker),
                         temporal_threshold,
+                        if has_cb { Some(&mut frame_cb) } else { None },
                     );
                     frames.push(AnimationFrame {
                         body,
@@ -288,7 +379,15 @@ impl Engine {
                 LibraryMetrics::Mono(info.clone())
             }
             CachedLibrary::Proportional { matcher, info } => {
-                for (img, delay_ms) in &decoded {
+                for (f_idx, (img, delay_ms)) in decoded.iter().enumerate() {
+                    let has_cb = on_progress.is_some();
+                    let mut frame_cb = |row_p: f32| {
+                        if let Some(cb) = on_progress.as_deref_mut() {
+                            let overall =
+                                base_p + (1.0 - base_p) * ((f_idx as f32 + row_p) / total_frames);
+                            cb(overall.clamp(0.0, 1.0));
+                        }
+                    };
                     let (body, _) = render_proportional_frame_body(
                         matcher,
                         img,
@@ -296,6 +395,7 @@ impl Engine {
                         cfg.html,
                         Some(&mut tracker),
                         temporal_threshold,
+                        if has_cb { Some(&mut frame_cb) } else { None },
                     );
                     frames.push(AnimationFrame {
                         body,

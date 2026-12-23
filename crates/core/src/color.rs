@@ -13,15 +13,30 @@ pub enum ColorMode {
     Original,
 }
 
-/// Converts an 8-bit sRGB channel `[0, 255]` to linear light `[0.0, 1.0]`.
+use std::sync::OnceLock;
+
+static SRGB_TO_LINEAR_LUT: OnceLock<[f32; 256]> = OnceLock::new();
+
 #[inline]
+fn srgb_lut() -> &'static [f32; 256] {
+    SRGB_TO_LINEAR_LUT.get_or_init(|| {
+        let mut lut = [0.0f32; 256];
+        for (i, slot) in lut.iter_mut().enumerate() {
+            let s = i as f32 / 255.0;
+            *slot = if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            };
+        }
+        lut
+    })
+}
+
+/// Converts an 8-bit sRGB channel `[0, 255]` to linear light `[0.0, 1.0]`.
+#[inline(always)]
 pub fn srgb_to_linear(c: u8) -> f32 {
-    let s = c as f32 / 255.0;
-    if s <= 0.04045 {
-        s / 12.92
-    } else {
-        ((s + 0.055) / 1.055).powf(2.4)
-    }
+    srgb_lut()[c as usize]
 }
 
 /// Converts a linear light channel `[0.0, 1.0]` back to 8-bit sRGB `[0, 255]`.

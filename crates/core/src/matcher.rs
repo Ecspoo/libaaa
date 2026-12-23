@@ -1,4 +1,4 @@
-use crate::features::{FeatureExtractor, FeatureSignature};
+use crate::features::{BandHorizPlan, FeatureExtractor, FeatureSignature, RowIntegralStrip};
 use crate::font::RasterizedGlyph;
 use crate::shaping::ShapingRules;
 use image::GrayImage;
@@ -19,6 +19,8 @@ pub struct CharacterFeature {
     pub character: char,
     pub raw_density: f32,
     pub normalized_density: f32,
+    /// Normalized 20D structural vector matching the KD-Tree point.
+    pub vector: [f32; 20],
     /// Normalized 8x8 PSF-blurred raster template in `[0.0, 1.0]` for Stage-2 re-ranking.
     pub raster_8x8: [f32; 64],
 }
@@ -210,6 +212,7 @@ impl CharacterMatcher {
                 character,
                 raw_density: sig.raw_density,
                 normalized_density,
+                vector: sig.vector,
                 raster_8x8: sig.raster_8x8,
             });
 
@@ -247,13 +250,27 @@ impl CharacterMatcher {
 
         let point = sanitize_point(&target.vector);
         let recall_k = (top_k.max(4) + 16).min(self.library.len());
-        let recalled = match self.tree.nearest(&point, recall_k, &squared_euclidean) {
-            Ok(res) if !res.is_empty() => res,
-            _ => return self.library.first(),
-        };
+        let mut recalled_buf: Vec<(f32, usize)> = Vec::with_capacity(recall_k);
+        if self.library.len() <= 128 {
+            for (idx, item) in self.library.iter().enumerate() {
+                recalled_buf.push((sq_dist_20(&point, &item.vector), idx));
+            }
+            if recalled_buf.len() > recall_k {
+                recalled_buf.select_nth_unstable_by(recall_k, |a, b| a.0.total_cmp(&b.0));
+                recalled_buf.truncate(recall_k);
+            }
+        } else {
+            let recalled = match self.tree.nearest(&point, recall_k, &squared_euclidean) {
+                Ok(res) if !res.is_empty() => res,
+                _ => return self.library.first(),
+            };
+            for &(sq_dist, &idx) in &recalled {
+                recalled_buf.push((sq_dist, idx));
+            }
+        }
 
-        let mut scored: Vec<(f32, usize)> = Vec::with_capacity(recalled.len());
-        for &(sq_dist, &idx) in &recalled {
+        let mut scored: Vec<(f32, usize)> = Vec::with_capacity(recalled_buf.len());
+        for &(sq_dist, idx) in &recalled_buf {
             let item = &self.library[idx];
             let feat_dist = sq_dist.max(0.0).sqrt() / FEATURE_DIST_NORM;
             let ras_dist = FeatureExtractor::raster_rmse(&target.raster_8x8, &item.raster_8x8);
@@ -342,6 +359,7 @@ pub struct ProportionalGlyph {
     pub advance_width: f32,
     pub raw_density: f32,
     pub normalized_density: f32,
+    pub vector: [f32; 20],
     pub raster_8x8: [f32; 64],
 }
 
@@ -530,6 +548,7 @@ impl ProportionalMatcher {
                     advance_width,
                     raw_density: sig.raw_density,
                     normalized_density,
+                    vector: sig.vector,
                     raster_8x8: sig.raster_8x8,
                 });
                 tree.add(sig.vector, idx).map_err(|e| {
@@ -607,79 +626,152 @@ impl ProportionalMatcher {
         let recall_base = top_k.max(4) + 12;
         let stop_expand_x = target_width_px - self.min_advance_width * 0.35;
         let active_x_limit = (stop_expand_x.ceil().max(1.0) as usize).min(row_w as usize);
+        let num_buckets = self.buckets.len();
 
-        // Precompute `(base_err_with_above_rep, glyph_idx)` for each `(x0, bucket_idx)` across the row.
-        // This is 100% independent across horizontal positions `x0` and scales linearly across CPU cores.
-        let compute_col = |x0: usize| -> Vec<Vec<(f32, usize)>> {
+        // Build O(1) prefix-sum integral tables ONCE for the entire row strip.
+        let integral = RowIntegralStrip::from_luma_row(
+            luma_raw,
+            luma_stride,
+            row_y0,
+            row_w as usize,
+            self.cell_height,
+        );
+
+        let bucket_plans: Vec<(u32, BandHorizPlan)> = self
+            .buckets
+            .iter()
+            .map(|b| {
+                let patch_w = b.representative_advance.round().max(1.0) as u32;
+                (patch_w, BandHorizPlan::new(patch_w))
+            })
+            .collect();
+
+        struct ColScores {
+            items: Vec<(f32, usize)>,
+            ranges: Vec<(u32, u32)>,
+        }
+
+        // Helper scoring all `(x0, bucket)` pairs into a flat `(items, bucket_ranges)` buffer.
+        let compute_col = |x0: usize| -> ColScores {
             let luma_bias = row_luma_bias.get(x0).copied().unwrap_or(0.0);
-            let mut per_bucket = Vec::with_capacity(self.buckets.len());
+            let mut items: Vec<(f32, usize)> = Vec::with_capacity(num_buckets * 8);
+            let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(num_buckets);
+            let mut stage1_buf: Vec<(f32, usize)> = Vec::with_capacity(64);
 
-            for bucket in &self.buckets {
+            for (b_idx, bucket) in self.buckets.iter().enumerate() {
+                let start_off = items.len() as u32;
                 let rep_adv = bucket.representative_advance;
                 if x0 as f32 + rep_adv > target_width_px + end_pad as f32 + 2.0 {
-                    per_bucket.push(Vec::new());
+                    ranges.push((start_off, 0));
                     continue;
                 }
 
-                let patch_w = rep_adv.round().max(1.0) as u32;
+                let (patch_w, ref default_plan) = bucket_plans[b_idx];
                 let actual_w = patch_w.min(row_w.saturating_sub(x0 as u32));
                 if actual_w == 0 {
-                    per_bucket.push(Vec::new());
+                    ranges.push((start_off, 0));
                     continue;
                 }
 
-                let sig = bucket.extractor.extract_from_strided(
-                    luma_raw,
-                    luma_stride,
-                    x0,
-                    row_y0,
-                    actual_w,
-                    self.cell_height,
-                    luma_bias,
-                );
-                let point = sanitize_point(&sig.vector);
-                let k_bucket = recall_base.min(bucket.glyphs.len());
-                let recalled = match bucket.tree.nearest(&point, k_bucket, &squared_euclidean) {
-                    Ok(res) if !res.is_empty() => res,
-                    _ => {
-                        per_bucket.push(Vec::new());
-                        continue;
-                    }
+                let sig = if actual_w == patch_w {
+                    integral.extract_patch(x0, default_plan, luma_bias)
+                } else {
+                    let tail_plan = BandHorizPlan::new(actual_w);
+                    integral.extract_patch(x0, &tail_plan, luma_bias)
                 };
 
+                let point = sanitize_point(&sig.vector);
                 let mid_x = x0 as f32 + 0.5 * rep_adv;
                 let above_char = find_char_at_x(above_row, mid_x);
+                let g_len = bucket.glyphs.len();
+                let k_bucket = recall_base.min(g_len);
 
-                let mut scored = Vec::with_capacity(recalled.len());
-                for &(sq_dist, &g_idx) in &recalled {
-                    let g = &bucket.glyphs[g_idx];
-                    let feat_dist = sq_dist.max(0.0).sqrt() / FEATURE_DIST_NORM;
-                    let ras_dist = FeatureExtractor::raster_rmse(&sig.raster_8x8, &g.raster_8x8);
-                    let above_rep = if repeat_penalty > 0.0
-                        && g.character != ' '
-                        && g.character != '\u{3000}'
-                        && Some(g.character) == above_char
-                    {
-                        0.6 * repeat_penalty
-                    } else {
-                        0.0
+                if g_len <= k_bucket {
+                    // Small bucket (common for ASCII): score all glyphs directly without KD-Tree.
+                    for (g_idx, g) in bucket.glyphs.iter().enumerate() {
+                        let sq_dist = sq_dist_20(&point, &g.vector);
+                        let feat_dist = sq_dist.max(0.0).sqrt() / FEATURE_DIST_NORM;
+                        let ras_dist =
+                            FeatureExtractor::raster_rmse(&sig.raster_8x8, &g.raster_8x8);
+                        let above_rep = if repeat_penalty > 0.0
+                            && g.character != ' '
+                            && g.character != '\u{3000}'
+                            && Some(g.character) == above_char
+                        {
+                            0.6 * repeat_penalty
+                        } else {
+                            0.0
+                        };
+                        let err = STAGE1_FEATURE_WEIGHT * feat_dist
+                            + STAGE2_RASTER_WEIGHT * ras_dist
+                            + above_rep;
+                        items.push((err, g_idx));
+                    }
+                } else if g_len <= 64 {
+                    stage1_buf.clear();
+                    for (g_idx, g) in bucket.glyphs.iter().enumerate() {
+                        stage1_buf.push((sq_dist_20(&point, &g.vector), g_idx));
+                    }
+                    stage1_buf.select_nth_unstable_by(k_bucket, |a, b| a.0.total_cmp(&b.0));
+                    for &(sq_dist, g_idx) in &stage1_buf[..k_bucket] {
+                        let g = &bucket.glyphs[g_idx];
+                        let feat_dist = sq_dist.max(0.0).sqrt() / FEATURE_DIST_NORM;
+                        let ras_dist =
+                            FeatureExtractor::raster_rmse(&sig.raster_8x8, &g.raster_8x8);
+                        let above_rep = if repeat_penalty > 0.0
+                            && g.character != ' '
+                            && g.character != '\u{3000}'
+                            && Some(g.character) == above_char
+                        {
+                            0.6 * repeat_penalty
+                        } else {
+                            0.0
+                        };
+                        let err = STAGE1_FEATURE_WEIGHT * feat_dist
+                            + STAGE2_RASTER_WEIGHT * ras_dist
+                            + above_rep;
+                        items.push((err, g_idx));
+                    }
+                } else {
+                    let recalled = match bucket.tree.nearest(&point, k_bucket, &squared_euclidean) {
+                        Ok(res) if !res.is_empty() => res,
+                        _ => {
+                            ranges.push((start_off, 0));
+                            continue;
+                        }
                     };
-                    let err =
-                        STAGE1_FEATURE_WEIGHT * feat_dist + STAGE2_RASTER_WEIGHT * ras_dist + above_rep;
-                    scored.push((err, g_idx));
+                    for &(sq_dist, &g_idx) in &recalled {
+                        let g = &bucket.glyphs[g_idx];
+                        let feat_dist = sq_dist.max(0.0).sqrt() / FEATURE_DIST_NORM;
+                        let ras_dist =
+                            FeatureExtractor::raster_rmse(&sig.raster_8x8, &g.raster_8x8);
+                        let above_rep = if repeat_penalty > 0.0
+                            && g.character != ' '
+                            && g.character != '\u{3000}'
+                            && Some(g.character) == above_char
+                        {
+                            0.6 * repeat_penalty
+                        } else {
+                            0.0
+                        };
+                        let err = STAGE1_FEATURE_WEIGHT * feat_dist
+                            + STAGE2_RASTER_WEIGHT * ras_dist
+                            + above_rep;
+                        items.push((err, g_idx));
+                    }
                 }
-                per_bucket.push(scored);
+
+                ranges.push((start_off, items.len() as u32 - start_off));
             }
-            per_bucket
+            ColScores { items, ranges }
         };
 
         #[cfg(feature = "parallel")]
-        let precomputed: Vec<Vec<Vec<(f32, usize)>>> =
+        let precomputed: Vec<ColScores> =
             (0..active_x_limit).into_par_iter().map(compute_col).collect();
 
         #[cfg(not(feature = "parallel"))]
-        let precomputed: Vec<Vec<Vec<(f32, usize)>>> =
-            (0..active_x_limit).map(compute_col).collect();
+        let precomputed: Vec<ColScores> = (0..active_x_limit).map(compute_col).collect();
 
         #[derive(Clone)]
         struct DpNode {
@@ -743,13 +835,14 @@ impl ProportionalMatcher {
 
             let x0 = (exact_x.round().clamp(0.0, (row_w - 1) as f32) as usize)
                 .min(active_x_limit.saturating_sub(1));
-            let col_buckets = &precomputed[x0];
+            let col = &precomputed[x0];
 
             for (b_idx, bucket) in self.buckets.iter().enumerate() {
-                let scored_list = &col_buckets[b_idx];
-                if scored_list.is_empty() {
+                let (start, len) = col.ranges[b_idx];
+                if len == 0 {
                     continue;
                 }
+                let scored_list = &col.items[start as usize..(start + len) as usize];
 
                 clean_list.clear();
                 let mut best_fallback: Option<(f32, f32, bool, usize)> = None;
@@ -809,12 +902,7 @@ impl ProportionalMatcher {
                         0
                     } else {
                         let k = top_k.min(clean_list.len());
-                        let scored: Vec<(f32, usize)> = clean_list[..k]
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &(e, _, _))| (e, i))
-                            .collect();
-                        sample_softmax(&scored, temp * 0.25, rng)
+                        sample_softmax_clean(&clean_list[..k], temp * 0.25, rng)
                     };
                     let (e, k_px, idx) = clean_list[pick_pos];
                     (idx, e, k_px, false)
@@ -1131,9 +1219,42 @@ fn filter_proportional_glyphs(
     Ok(out)
 }
 
+#[inline(always)]
+fn sq_dist_20(a: &[f32; 20], b: &[f32; 20]) -> f32 {
+    let mut sum = 0.0f32;
+    for i in 0..20 {
+        let d = a[i] - b[i];
+        sum += d * d;
+    }
+    sum
+}
+
 fn sample_softmax<R: Rng>(candidates: &[(f32, usize)], temp: f32, rng: &mut R) -> usize {
     let max_neg_dist = -candidates[0].0 / temp;
-    let mut weights = Vec::with_capacity(candidates.len());
+    let mut stack_w = [0.0f32; 64];
+    let n = candidates.len();
+    if n <= stack_w.len() {
+        let mut total_w = 0.0f32;
+        for (i, &(dist, _)) in candidates.iter().enumerate() {
+            let w = ((-dist / temp) - max_neg_dist).exp();
+            let safe_w = if w.is_finite() { w } else { 0.0 };
+            stack_w[i] = safe_w;
+            total_w += safe_w;
+        }
+        if total_w <= 0.0 || !total_w.is_finite() {
+            return candidates[0].1;
+        }
+        let mut r = rng.gen::<f32>() * total_w;
+        for (i, &w) in stack_w[..n].iter().enumerate() {
+            r -= w;
+            if r <= 0.0 {
+                return candidates[i].1;
+            }
+        }
+        return candidates[0].1;
+    }
+
+    let mut weights = Vec::with_capacity(n);
     for &(dist, _) in candidates {
         let w = ((-dist / temp) - max_neg_dist).exp();
         weights.push(if w.is_finite() { w } else { 0.0 });
@@ -1152,6 +1273,30 @@ fn sample_softmax<R: Rng>(candidates: &[(f32, usize)], temp: f32, rng: &mut R) -
         }
     }
     candidates[0].1
+}
+
+fn sample_softmax_clean<R: Rng>(clean: &[(f32, f32, usize)], temp: f32, rng: &mut R) -> usize {
+    let max_neg_dist = -clean[0].0 / temp;
+    let mut stack_w = [0.0f32; 64];
+    let n = clean.len().min(stack_w.len());
+    let mut total_w = 0.0f32;
+    for (i, &(dist, _, _)) in clean[..n].iter().enumerate() {
+        let w = ((-dist / temp) - max_neg_dist).exp();
+        let safe_w = if w.is_finite() { w } else { 0.0 };
+        stack_w[i] = safe_w;
+        total_w += safe_w;
+    }
+    if total_w <= 0.0 || !total_w.is_finite() {
+        return 0;
+    }
+    let mut r = rng.gen::<f32>() * total_w;
+    for (i, &w) in stack_w[..n].iter().enumerate() {
+        r -= w;
+        if r <= 0.0 {
+            return i;
+        }
+    }
+    0
 }
 
 #[cfg(test)]
