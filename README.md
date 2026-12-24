@@ -221,7 +221,7 @@ Both `animate` and `stream` default to `--temp 0.0` and apply temporal luma stab
 
 All bindings share `libaaa_core::engine::Engine` with automatic glyph library caching across repeated calls:
 
-- **WebAssembly (`crates/wasm`)**: Build with `RUSTFLAGS="-C target-feature=+simd128" wasm-pack build crates/wasm --target web` (or `cargo build --release -p libaaa-wasm --target wasm32-unknown-unknown` + `wasm-bindgen --target web`). Exposes `WasmEngine::is_monospace`, `WasmEngine::render`, `WasmEngine::render_with_options`, and `WasmEngine::render_animation` (returning `WasmAnimation` with per-frame access and HTML export).
+- **WebAssembly (`crates/wasm`)**: Build with `RUSTFLAGS="-C target-feature=+simd128" wasm-pack build crates/wasm --target web` (or `cargo build --release -p libaaa-wasm --target wasm32-unknown-unknown` + `wasm-bindgen --target web`). Exposes `WasmEngine::is_monospace`, `WasmEngine::render`, `WasmEngine::render_with_options`, `WasmEngine::render_structured` (plain text + packed UTF-16 RGB color runs), and `WasmEngine::render_animation` (returning `WasmAnimation` with per-frame access and HTML export).
 - **Python (`crates/python`)**: Build with `maturin develop --release -m crates/python/Cargo.toml`. Releases the GIL during rendering and exposes `PythonEngine.render(...)`, `render_animation_html(...)`, and `render_animation_frames(...)`.
 - **C/C++ FFI (`crates/ffi`)**: Generate C header via `cbindgen --config crates/ffi/cbindgen.toml --crate libaaa-ffi --output libaaa.h`. Exposes `libaaa_engine_render`, `libaaa_engine_render_ex`, and `libaaa_engine_render_animation_html`; all `extern "C"` entrypoints guard against unwinding and report errors via `libaaa_last_error()`.
 

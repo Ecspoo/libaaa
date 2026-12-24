@@ -5,9 +5,11 @@ use crate::color::ColorMode;
 use crate::decode::decode_image_bytes;
 use crate::font::FontManager;
 use crate::generator::{
-    render_mono_frame_body, render_mono_html_with_progress, render_mono_text_with_progress,
-    render_proportional_frame_body, render_proportional_html_with_progress,
+    render_mono_frame_body, render_mono_html_with_progress, render_mono_structured_with_progress,
+    render_mono_text_with_progress, render_proportional_frame_body,
+    render_proportional_html_with_progress, render_proportional_structured_with_progress,
     render_proportional_text_with_progress, LayoutMode, ProportionalRenderStats, RenderOptions,
+    StructuredRender,
 };
 use crate::matcher::{
     CharacterMatcher, LibraryInfo, ProportionalLibraryInfo, ProportionalMatcher,
@@ -66,6 +68,15 @@ pub enum LibraryMetrics {
 #[derive(Debug, Clone)]
 pub struct RenderOutput {
     pub content: String,
+    pub library: LibraryMetrics,
+    pub proportional_stats: Option<ProportionalRenderStats>,
+    pub cache_hit: bool,
+}
+
+/// Complete output of a structured rendering pass (plain text + UTF-16 color runs).
+#[derive(Debug, Clone)]
+pub struct StructuredRenderOutput {
+    pub rendered: StructuredRender,
     pub library: LibraryMetrics,
     pub proportional_stats: Option<ProportionalRenderStats>,
     pub cache_hit: bool,
@@ -242,6 +253,82 @@ impl Engine {
                 };
                 Ok(RenderOutput {
                     content,
+                    library: LibraryMetrics::Proportional(info.clone()),
+                    proportional_stats: Some(stats),
+                    cache_hit,
+                })
+            }
+        }
+    }
+
+    /// Decodes an image from memory and renders structured plain text + UTF-16 color runs
+    /// while reporting real progress in `[0.0, 1.0]`.
+    pub fn render_bytes_structured_with_progress(
+        &self,
+        image_bytes: &[u8],
+        cfg: &EngineRenderConfig,
+        mut on_progress: Option<&mut dyn FnMut(f32)>,
+    ) -> Result<StructuredRenderOutput, String> {
+        if let Some(cb) = on_progress.as_deref_mut() {
+            cb(0.0);
+        }
+        let img = decode_image_bytes(image_bytes)?;
+        if let Some(cb) = on_progress.as_deref_mut() {
+            cb(0.04);
+        }
+        self.render_structured_with_progress(&img, cfg, on_progress)
+    }
+
+    /// Renders a decoded image into structured plain text + UTF-16 color runs while reporting
+    /// real progress in `[0.0, 1.0]`.
+    pub fn render_structured_with_progress(
+        &self,
+        img: &DynamicImage,
+        cfg: &EngineRenderConfig,
+        mut on_progress: Option<&mut dyn FnMut(f32)>,
+    ) -> Result<StructuredRenderOutput, String> {
+        let (cached, cache_hit) = self.get_or_build_library(cfg)?;
+        let base_p = if cache_hit { 0.06f32 } else { 0.18f32 };
+        if let Some(cb) = on_progress.as_deref_mut() {
+            cb(base_p);
+        }
+        let render_opts = effective_render_options(cfg);
+        let span = 1.0 - base_p;
+
+        let has_cb = on_progress.is_some();
+        let mut mapped_cb = |row_p: f32| {
+            if let Some(cb) = on_progress.as_deref_mut() {
+                cb((base_p + span * row_p).clamp(0.0, 1.0));
+            }
+        };
+        let row_progress: Option<&mut dyn FnMut(f32)> = if has_cb {
+            Some(&mut mapped_cb)
+        } else {
+            None
+        };
+
+        match cached.as_ref() {
+            CachedLibrary::Mono { matcher, info } => {
+                let rendered = render_mono_structured_with_progress(
+                    matcher,
+                    info.cell_width,
+                    info.cell_height,
+                    img,
+                    &render_opts,
+                    row_progress,
+                );
+                Ok(StructuredRenderOutput {
+                    rendered,
+                    library: LibraryMetrics::Mono(info.clone()),
+                    proportional_stats: None,
+                    cache_hit,
+                })
+            }
+            CachedLibrary::Proportional { matcher, info } => {
+                let (rendered, stats) =
+                    render_proportional_structured_with_progress(matcher, img, &render_opts, row_progress);
+                Ok(StructuredRenderOutput {
+                    rendered,
                     library: LibraryMetrics::Proportional(info.clone()),
                     proportional_stats: Some(stats),
                     cache_hit,

@@ -67,6 +67,37 @@ struct RenderedCell {
     b: u8,
 }
 
+/// A contiguous run of characters sharing the same RGB color, indexed by UTF-16 code units
+/// (directly compatible with JavaScript strings and Figma `TextNode.setRangeFills(start, end, ...)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColorRun {
+    /// Inclusive UTF-16 code-unit start offset into `StructuredRender::text`.
+    pub utf16_start: u32,
+    /// Exclusive UTF-16 code-unit end offset into `StructuredRender::text`.
+    pub utf16_end: u32,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+/// Structured rendering output separating plain text from merged UTF-16 RGB color runs,
+/// designed for native rich-text consumers (such as Figma `TextNode`s and canvas/editor UIs).
+#[derive(Debug, Clone, Default)]
+pub struct StructuredRender {
+    /// Plain newline-joined text (no trailing newline), matching the UTF-16 offsets in `runs`.
+    pub text: String,
+    /// Merged contiguous color runs (empty when `use_color == false`).
+    pub runs: Vec<ColorRun>,
+    /// Number of rendered text rows.
+    pub rows: u32,
+    /// Total rendered glyph count excluding newlines.
+    pub char_count: u32,
+    /// Target row width in pixels (`cols * cell_width` for mono, `target_width_px` for proportional).
+    pub target_width_px: f32,
+    /// Line cell height in pixels at the requested font size and DPI.
+    pub cell_height_px: u32,
+}
+
 /// Diagnostics reported after a proportional rendering pass.
 #[derive(Debug, Clone, Default)]
 pub struct ProportionalRenderStats {
@@ -76,6 +107,49 @@ pub struct ProportionalRenderStats {
     pub min_row_width_px: f32,
     pub max_row_width_px: f32,
     pub kern_fallbacks: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_mono_structured_with_progress(
+    matcher: &CharacterMatcher,
+    cell_width: u32,
+    cell_height: u32,
+    img: &DynamicImage,
+    opts: &RenderOptions,
+    on_progress: Option<&mut dyn FnMut(f32)>,
+) -> StructuredRender {
+    let grid = render_mono_grid(
+        matcher,
+        cell_width,
+        cell_height,
+        img,
+        opts,
+        None,
+        0.0,
+        on_progress,
+    );
+    format_structured(
+        &grid,
+        opts.use_color,
+        opts.cols as f32 * cell_width as f32,
+        cell_height,
+    )
+}
+
+pub(crate) fn render_proportional_structured_with_progress(
+    matcher: &ProportionalMatcher,
+    img: &DynamicImage,
+    opts: &RenderOptions,
+    on_progress: Option<&mut dyn FnMut(f32)>,
+) -> (StructuredRender, ProportionalRenderStats) {
+    let (grid, stats) = render_proportional_grid(matcher, img, opts, None, 0.0, on_progress);
+    let structured = format_structured(
+        &grid,
+        opts.use_color,
+        stats.target_width_px,
+        matcher.cell_height,
+    );
+    (structured, stats)
 }
 
 /// Renders monospace pure-text or ANSI TrueColor output from a borrowed `CharacterMatcher`.
@@ -1090,6 +1164,78 @@ fn sanitize_nonneg(v: f32) -> f32 {
     }
 }
 
+fn format_structured(
+    grid: &[Vec<RenderedCell>],
+    use_color: bool,
+    target_width_px: f32,
+    cell_height_px: u32,
+) -> StructuredRender {
+    let rows = grid.len() as u32;
+    let total_chars: usize = grid.iter().map(Vec::len).sum();
+    let mut text = String::with_capacity(total_chars + grid.len());
+    let mut runs: Vec<ColorRun> = Vec::new();
+    let mut utf16_pos: u32 = 0;
+
+    // Track the open run and its last non-whitespace end so trailing whitespace is excluded,
+    // while whitespace between two identical-color glyphs is folded into a single run.
+    let mut open_color: Option<(u8, u8, u8)> = None;
+    let mut open_start: u32 = 0;
+    let mut open_ink_end: u32 = 0;
+
+    for (row_idx, row) in grid.iter().enumerate() {
+        for cell in row {
+            let start = utf16_pos;
+            text.push(cell.ch);
+            utf16_pos += cell.ch.len_utf16() as u32;
+
+            if !use_color || cell.ch == ' ' || cell.ch == '\u{3000}' {
+                continue;
+            }
+
+            let c = (cell.r, cell.g, cell.b);
+            if open_color == Some(c) {
+                open_ink_end = utf16_pos;
+            } else {
+                if let Some((r, g, b)) = open_color {
+                    runs.push(ColorRun {
+                        utf16_start: open_start,
+                        utf16_end: open_ink_end,
+                        r,
+                        g,
+                        b,
+                    });
+                }
+                open_color = Some(c);
+                open_start = start;
+                open_ink_end = utf16_pos;
+            }
+        }
+        if row_idx + 1 < grid.len() {
+            text.push('\n');
+            utf16_pos += 1;
+        }
+    }
+
+    if let Some((r, g, b)) = open_color {
+        runs.push(ColorRun {
+            utf16_start: open_start,
+            utf16_end: open_ink_end,
+            r,
+            g,
+            b,
+        });
+    }
+
+    StructuredRender {
+        text,
+        runs,
+        rows,
+        char_count: total_chars as u32,
+        target_width_px,
+        cell_height_px,
+    }
+}
+
 fn format_text(grid: &[Vec<RenderedCell>], use_color: bool) -> String {
     let mut output = String::new();
     for row in grid {
@@ -1517,5 +1663,42 @@ mod tests {
             last.contains('@'),
             "slow brightness drift must eventually re-render instead of staying frozen"
         );
+    }
+
+    #[test]
+    fn structured_format_tracks_utf16_offsets_and_merges_runs_across_whitespace() {
+        let grid = vec![
+            vec![
+                RenderedCell { ch: ' ', r: 0, g: 0, b: 0 },
+                RenderedCell { ch: 'A', r: 255, g: 0, b: 0 },
+                RenderedCell { ch: ' ', r: 10, g: 20, b: 30 },
+                RenderedCell { ch: 'B', r: 255, g: 0, b: 0 },
+            ],
+            vec![
+                RenderedCell { ch: 'C', r: 255, g: 0, b: 0 },
+                RenderedCell { ch: '\u{1F600}', r: 0, g: 255, b: 0 }, // 2 UTF-16 code units
+                RenderedCell { ch: 'D', r: 0, g: 0, b: 255 },
+                RenderedCell { ch: ' ', r: 0, g: 0, b: 0 },
+            ],
+        ];
+        let s = format_structured(&grid, true, 64.0, 16);
+        assert_eq!(s.text, " A B\nC\u{1F600}D ");
+        assert_eq!(s.rows, 2);
+        assert_eq!(s.char_count, 8);
+        assert_eq!(
+            s.runs,
+            vec![
+                // "A B\nC" -> UTF-16 indices [1, 6)
+                ColorRun { utf16_start: 1, utf16_end: 6, r: 255, g: 0, b: 0 },
+                // surrogate pair at [6, 8)
+                ColorRun { utf16_start: 6, utf16_end: 8, r: 0, g: 255, b: 0 },
+                // 'D' at [8, 9), trailing space excluded
+                ColorRun { utf16_start: 8, utf16_end: 9, r: 0, g: 0, b: 255 },
+            ]
+        );
+
+        let mono = format_structured(&grid, false, 64.0, 16);
+        assert!(mono.runs.is_empty());
+        assert_eq!(mono.text, s.text);
     }
 }

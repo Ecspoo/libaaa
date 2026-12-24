@@ -2,7 +2,7 @@ use libaaa_core::animation::decode_animation_rgba_frames;
 use libaaa_core::engine::{
     parse_color_mode, parse_layout_mode, AnimationOutput, Engine, EngineRenderConfig,
 };
-use libaaa_core::generator::RenderOptions;
+use libaaa_core::generator::{RenderOptions, StructuredRender};
 use wasm_bindgen::prelude::*;
 
 #[allow(clippy::too_many_arguments)]
@@ -101,6 +101,52 @@ pub fn decode_source_frames(bytes: &[u8], max_dim: u32) -> Result<WasmSourceFram
         height,
         frames,
     })
+}
+
+/// Structured rendering output returned by `WasmEngine::render_structured`, separating plain
+/// text from packed UTF-16 RGB color runs (`[utf16_start, utf16_end, 0xRRGGBB, ...]`).
+#[wasm_bindgen]
+pub struct WasmStructuredRender {
+    inner: StructuredRender,
+}
+
+#[wasm_bindgen]
+impl WasmStructuredRender {
+    pub fn text(&self) -> String {
+        self.inner.text.clone()
+    }
+
+    pub fn rows(&self) -> u32 {
+        self.inner.rows
+    }
+
+    pub fn char_count(&self) -> u32 {
+        self.inner.char_count
+    }
+
+    pub fn target_width_px(&self) -> f32 {
+        self.inner.target_width_px
+    }
+
+    pub fn cell_height_px(&self) -> u32 {
+        self.inner.cell_height_px
+    }
+
+    pub fn run_count(&self) -> usize {
+        self.inner.runs.len()
+    }
+
+    /// Returns a packed `Uint32Array` of triples `[utf16_start, utf16_end, (r << 16) | (g << 8) | b]`
+    /// for zero-overhead transfer to rich-text consumers such as Figma `TextNode.setRangeFills`.
+    pub fn runs_packed(&self) -> Vec<u32> {
+        let mut out = Vec::with_capacity(self.inner.runs.len() * 3);
+        for run in &self.inner.runs {
+            out.push(run.utf16_start);
+            out.push(run.utf16_end);
+            out.push(((run.r as u32) << 16) | ((run.g as u32) << 8) | (run.b as u32));
+        }
+        out
+    }
 }
 
 /// Rendered animation result returned by `WasmEngine::render_animation`.
@@ -260,6 +306,70 @@ impl WasmEngine {
             .render_bytes_with_progress(image_bytes, &cfg, cb_opt)
             .map_err(|e| JsValue::from_str(&e))?;
         Ok(out.content)
+    }
+
+    /// Renders structured plain text + packed UTF-16 RGB color runs (ideal for Figma `TextNode`s
+    /// and native rich-text consumers), optionally reporting real progress `[0, 1]` via `on_progress`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_structured(
+        &self,
+        image_bytes: &[u8],
+        cols: u32,
+        size_pt: f32,
+        dpi: f32,
+        top_k: usize,
+        temp: f32,
+        color: bool,
+        preset: &str,
+        layout: &str,
+        color_mode: &str,
+        invert: bool,
+        gamma: f32,
+        sharpen: f32,
+        dither: f32,
+        repeat_penalty: f32,
+        kern_threshold: f32,
+        seed: Option<u64>,
+        on_progress: Option<js_sys::Function>,
+    ) -> Result<WasmStructuredRender, JsValue> {
+        let cfg = build_engine_config(
+            cols,
+            size_pt,
+            dpi,
+            top_k,
+            temp,
+            color,
+            false,
+            preset,
+            layout,
+            color_mode,
+            invert,
+            gamma,
+            sharpen,
+            dither,
+            repeat_penalty,
+            kern_threshold,
+            false,
+            "CustomFont",
+            seed,
+        )?;
+        let mut js_cb = |p: f32| {
+            if let Some(ref f) = on_progress {
+                let _ = f.call1(&JsValue::NULL, &JsValue::from_f64(p as f64));
+            }
+        };
+        let cb_opt: Option<&mut dyn FnMut(f32)> = if on_progress.is_some() {
+            Some(&mut js_cb)
+        } else {
+            None
+        };
+        let out = self
+            .engine
+            .render_bytes_structured_with_progress(image_bytes, &cfg, cb_opt)
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(WasmStructuredRender {
+            inner: out.rendered,
+        })
     }
 
     /// Decodes an animated GIF, APNG, or WebP and renders all frames with temporal stabilization,
