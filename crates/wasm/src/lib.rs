@@ -1,7 +1,9 @@
 use libaaa_core::animation::decode_animation_rgba_frames;
 use libaaa_core::engine::{
-    parse_color_mode, parse_layout_mode, AnimationOutput, Engine, EngineRenderConfig,
+    parse_color_mode, parse_layout_mode, parse_line_height_mode, AnimationOutput, Engine,
+    EngineRenderConfig,
 };
+use libaaa_core::font::LineHeightMode;
 use libaaa_core::generator::{RenderOptions, StructuredRender};
 use wasm_bindgen::prelude::*;
 
@@ -26,14 +28,22 @@ fn build_engine_config(
     embed_font: bool,
     font_name: &str,
     seed: Option<u64>,
+    line_height_mode: Option<String>,
+    line_height_px: Option<f32>,
 ) -> Result<EngineRenderConfig, JsValue> {
     let layout_mode = parse_layout_mode(layout).map_err(|e| JsValue::from_str(&e))?;
     let parsed_color_mode = parse_color_mode(color_mode).map_err(|e| JsValue::from_str(&e))?;
+    let parsed_line_height_mode = match line_height_mode.as_deref() {
+        Some(m) => parse_line_height_mode(m).map_err(|e| JsValue::from_str(&e))?,
+        None => LineHeightMode::Hhea,
+    };
 
     Ok(EngineRenderConfig {
         size_pt,
         dpi,
         layout: layout_mode,
+        line_height_mode: parsed_line_height_mode,
+        line_height_px,
         kern_threshold,
         preset: if preset.is_empty() {
             None
@@ -239,12 +249,15 @@ impl WasmEngine {
             "CustomFont",
             None,
             None,
+            None,
+            None,
         )
     }
 
     /// Full rendering API exposing proportional 1D DP layout, color modes, invert,
     /// sharpening, error diffusion, repetition penalty, kerning threshold, RNG seed,
-    /// and an optional JS progress callback `(progress: number) => void` in `[0, 1]`.
+    /// an optional JS progress callback `(progress: number) => void` in `[0, 1]`,
+    /// and optional line-height controls (`"hhea"` | `"typo"` / `"auto"` | `"win"`, plus explicit `line_height_px`).
     #[allow(clippy::too_many_arguments)]
     pub fn render_with_options(
         &self,
@@ -269,6 +282,8 @@ impl WasmEngine {
         font_name: &str,
         seed: Option<u64>,
         on_progress: Option<js_sys::Function>,
+        line_height_mode: Option<String>,
+        line_height_px: Option<f32>,
     ) -> Result<String, JsValue> {
         let cfg = build_engine_config(
             cols,
@@ -290,6 +305,8 @@ impl WasmEngine {
             embed_font,
             font_name,
             seed,
+            line_height_mode,
+            line_height_px,
         )?;
         let mut js_cb = |p: f32| {
             if let Some(ref f) = on_progress {
@@ -309,7 +326,8 @@ impl WasmEngine {
     }
 
     /// Renders structured plain text + packed UTF-16 RGB color runs (ideal for Figma `TextNode`s
-    /// and native rich-text consumers), optionally reporting real progress `[0, 1]` via `on_progress`.
+    /// and native rich-text consumers), optionally reporting real progress `[0, 1]` via `on_progress`
+    /// and configuring line-height calculation (`"hhea"` | `"typo"` / `"auto"` | `"win"`, plus explicit `line_height_px`).
     #[allow(clippy::too_many_arguments)]
     pub fn render_structured(
         &self,
@@ -331,6 +349,8 @@ impl WasmEngine {
         kern_threshold: f32,
         seed: Option<u64>,
         on_progress: Option<js_sys::Function>,
+        line_height_mode: Option<String>,
+        line_height_px: Option<f32>,
     ) -> Result<WasmStructuredRender, JsValue> {
         let cfg = build_engine_config(
             cols,
@@ -352,6 +372,8 @@ impl WasmEngine {
             false,
             "CustomFont",
             seed,
+            line_height_mode,
+            line_height_px,
         )?;
         let mut js_cb = |p: f32| {
             if let Some(ref f) = on_progress {
@@ -373,7 +395,7 @@ impl WasmEngine {
     }
 
     /// Decodes an animated GIF, APNG, or WebP and renders all frames with temporal stabilization,
-    /// optionally reporting progress `[0, 1]` via `on_progress`.
+    /// optionally reporting progress `[0, 1]` via `on_progress` and configuring line height.
     #[allow(clippy::too_many_arguments)]
     pub fn render_animation(
         &self,
@@ -401,6 +423,8 @@ impl WasmEngine {
         loop_anim: bool,
         fps_override: Option<f32>,
         on_progress: Option<js_sys::Function>,
+        line_height_mode: Option<String>,
+        line_height_px: Option<f32>,
     ) -> Result<WasmAnimation, JsValue> {
         let cfg = build_engine_config(
             cols,
@@ -422,6 +446,8 @@ impl WasmEngine {
             embed_font,
             font_name,
             seed,
+            line_height_mode,
+            line_height_px,
         )?;
         let mut js_cb = |p: f32| {
             if let Some(ref f) = on_progress {

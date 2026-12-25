@@ -3,7 +3,7 @@ use crate::animation::{
 };
 use crate::color::ColorMode;
 use crate::decode::decode_image_bytes;
-use crate::font::FontManager;
+use crate::font::{FontManager, LineHeightMode};
 use crate::generator::{
     render_mono_frame_body, render_mono_html_with_progress, render_mono_structured_with_progress,
     render_mono_text_with_progress, render_proportional_frame_body,
@@ -27,6 +27,9 @@ pub struct EngineRenderConfig {
     pub size_pt: f32,
     pub dpi: f32,
     pub layout: LayoutMode,
+    pub line_height_mode: LineHeightMode,
+    /// Optional explicit line height in pixels overriding the font's automatic line metrics.
+    pub line_height_px: Option<f32>,
     pub kern_threshold: f32,
     pub preset: Option<String>,
     pub whitelist: Option<String>,
@@ -44,6 +47,8 @@ impl Default for EngineRenderConfig {
             size_pt: 12.0,
             dpi: 96.0,
             layout: LayoutMode::Mono,
+            line_height_mode: LineHeightMode::Hhea,
+            line_height_px: None,
             kern_threshold: DEFAULT_KERN_THRESHOLD_PX,
             preset: Some("ascii".to_string()),
             whitelist: None,
@@ -97,6 +102,8 @@ struct CacheKey {
     layout: LayoutMode,
     size_pt_bits: u32,
     dpi_bits: u32,
+    line_height_mode: LineHeightMode,
+    line_height_px_bits: Option<u32>,
     whitelist: Option<String>,
     blacklist: Option<String>,
 }
@@ -536,11 +543,20 @@ impl Engine {
             return Err("cols must be > 0".to_string());
         }
 
+        let line_height_px = match cfg.line_height_px {
+            Some(lh) if !lh.is_finite() || lh <= 0.0 => {
+                return Err(format!("invalid line_height_px: {}", lh));
+            }
+            other => other,
+        };
+
         let (whitelist, blacklist) = resolve_filters(cfg)?;
         let key = CacheKey {
             layout: cfg.layout,
             size_pt_bits: cfg.size_pt.to_bits(),
             dpi_bits: cfg.dpi.to_bits(),
+            line_height_mode: cfg.line_height_mode,
+            line_height_px_bits: line_height_px.map(f32::to_bits),
             whitelist: whitelist.clone(),
             blacklist: blacklist.clone(),
         };
@@ -563,11 +579,13 @@ impl Engine {
         match cached_opt {
             Some(lib) => Ok((lib, true)),
             None => {
-                let glyphs = self.manager.rasterize_filtered(
+                let glyphs = self.manager.rasterize_with_line_height(
                     cfg.size_pt,
                     cfg.dpi,
                     whitelist.as_deref(),
                     blacklist.as_deref(),
+                    cfg.line_height_mode,
+                    line_height_px,
                 )?;
 
                 let built = Arc::new(match cfg.layout {
@@ -612,6 +630,19 @@ fn effective_render_options(cfg: &EngineRenderConfig) -> RenderOptions {
         render_opts.kern_threshold = cfg.kern_threshold;
     }
     render_opts
+}
+
+/// Parses a line-height calculation mode name (`"hhea"`, `"typo"` / `"auto"`, or `"win"`).
+pub fn parse_line_height_mode(name: &str) -> Result<LineHeightMode, String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "" | "hhea" => Ok(LineHeightMode::Hhea),
+        "typo" | "auto" | "os2" | "os/2" => Ok(LineHeightMode::Typo),
+        "win" | "windows" => Ok(LineHeightMode::Win),
+        other => Err(format!(
+            "unknown line height mode '{}': expected 'hhea', 'typo'/'auto', or 'win'",
+            other
+        )),
+    }
 }
 
 /// Parses a layout mode name (`"mono"` or `"proportional"`).
@@ -825,5 +856,114 @@ mod tests {
             .html_document
             .unwrap()
             .contains("const delays = [50,50];"));
+    }
+
+    #[test]
+    fn parses_line_height_modes() {
+        assert_eq!(parse_line_height_mode("").unwrap(), LineHeightMode::Hhea);
+        assert_eq!(parse_line_height_mode("hhea").unwrap(), LineHeightMode::Hhea);
+        assert_eq!(parse_line_height_mode("typo").unwrap(), LineHeightMode::Typo);
+        assert_eq!(parse_line_height_mode("auto").unwrap(), LineHeightMode::Typo);
+        assert_eq!(parse_line_height_mode("OS/2").unwrap(), LineHeightMode::Typo);
+        assert_eq!(parse_line_height_mode("win").unwrap(), LineHeightMode::Win);
+        assert_eq!(parse_line_height_mode("windows").unwrap(), LineHeightMode::Win);
+        assert!(parse_line_height_mode("unknown").is_err());
+    }
+
+    #[test]
+    fn line_height_mode_and_override_update_rows_and_isolate_cache() {
+        let font_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../web/fonts/Inter-Regular.ttf");
+        let font_bytes = std::fs::read(&font_path).expect("bundled Inter-Regular.ttf");
+
+        let engine = Engine::new(font_bytes).unwrap();
+        let img = DynamicImage::ImageRgb8(image::ImageBuffer::from_pixel(
+            64,
+            64,
+            image::Rgb([160, 160, 160]),
+        ));
+
+        let base_cfg = EngineRenderConfig {
+            size_pt: 12.0,
+            dpi: 72.0,
+            layout: LayoutMode::Proportional,
+            line_height_mode: LineHeightMode::Hhea,
+            line_height_px: None,
+            preset: Some("simple".to_string()),
+            render: RenderOptions {
+                cols: 30,
+                temp: 0.0,
+                seed: Some(7),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let out_hhea = engine
+            .render_structured_with_progress(&img, &base_cfg, None)
+            .unwrap();
+        assert!(!out_hhea.cache_hit);
+        assert_eq!(out_hhea.rendered.cell_height_px, 15);
+
+        // Repeating identical config hits cache
+        let out_hhea_2 = engine
+            .render_structured_with_progress(&img, &base_cfg, None)
+            .unwrap();
+        assert!(out_hhea_2.cache_hit);
+
+        // Switching to Typo or Win must isolate cache (separate CacheKey)
+        let typo_cfg = EngineRenderConfig {
+            line_height_mode: LineHeightMode::Typo,
+            ..base_cfg.clone()
+        };
+        let out_typo = engine
+            .render_structured_with_progress(&img, &typo_cfg, None)
+            .unwrap();
+        assert!(!out_typo.cache_hit);
+
+        let win_cfg = EngineRenderConfig {
+            line_height_mode: LineHeightMode::Win,
+            ..base_cfg.clone()
+        };
+        let out_win = engine
+            .render_structured_with_progress(&img, &win_cfg, None)
+            .unwrap();
+        assert!(!out_win.cache_hit);
+
+        // Explicit tight vs loose line_height_px changes cell_height_px, row count, and cache key
+        let tight_cfg = EngineRenderConfig {
+            line_height_px: Some(10.0),
+            ..base_cfg.clone()
+        };
+        let out_tight = engine
+            .render_structured_with_progress(&img, &tight_cfg, None)
+            .unwrap();
+        assert!(!out_tight.cache_hit);
+        assert_eq!(out_tight.rendered.cell_height_px, 10);
+
+        let loose_cfg = EngineRenderConfig {
+            line_height_px: Some(20.0),
+            ..base_cfg.clone()
+        };
+        let out_loose = engine
+            .render_structured_with_progress(&img, &loose_cfg, None)
+            .unwrap();
+        assert!(!out_loose.cache_hit);
+        assert_eq!(out_loose.rendered.cell_height_px, 20);
+        assert!(
+            out_tight.rendered.rows > out_loose.rendered.rows,
+            "tighter line height ({} rows) must produce more rows than looser ({} rows)",
+            out_tight.rendered.rows,
+            out_loose.rendered.rows
+        );
+
+        // Invalid line_height_px must error cleanly
+        let bad_cfg = EngineRenderConfig {
+            line_height_px: Some(-5.0),
+            ..base_cfg
+        };
+        assert!(engine
+            .render_structured_with_progress(&img, &bad_cfg, None)
+            .is_err());
     }
 }

@@ -4,7 +4,7 @@ use libaaa_core::animation::{TemporalTracker, DEFAULT_TEMPORAL_THRESHOLD};
 use libaaa_core::color::ColorMode;
 use libaaa_core::decode::{decode_image_bytes, decode_image_path};
 use libaaa_core::engine::{Engine, EngineRenderConfig, LibraryMetrics};
-use libaaa_core::font::FontManager;
+use libaaa_core::font::{FontManager, LineHeightMode};
 use libaaa_core::generator::{LayoutMode, RenderOptions};
 use libaaa_core::shaping::DEFAULT_KERN_THRESHOLD_PX;
 use std::fs::File;
@@ -45,6 +45,27 @@ impl From<CliLayoutMode> for LayoutMode {
         match m {
             CliLayoutMode::Mono => LayoutMode::Mono,
             CliLayoutMode::Proportional => LayoutMode::Proportional,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliLineHeightMode {
+    /// Always use hhea line metrics (ascent - descent + line_gap)
+    Hhea,
+    /// Follow OS/2 fsSelection USE_TYPO_METRICS, falling back to hhea
+    #[value(alias = "auto")]
+    Typo,
+    /// Follow Windows DirectWrite metrics (OS/2 sTypo when USE_TYPO_METRICS is set, else usWin)
+    Win,
+}
+
+impl From<CliLineHeightMode> for LineHeightMode {
+    fn from(m: CliLineHeightMode) -> Self {
+        match m {
+            CliLineHeightMode::Hhea => LineHeightMode::Hhea,
+            CliLineHeightMode::Typo => LineHeightMode::Typo,
+            CliLineHeightMode::Win => LineHeightMode::Win,
         }
     }
 }
@@ -104,6 +125,14 @@ struct RenderArgs {
     /// Layout engine mode
     #[arg(long, value_enum, default_value_t = CliLayoutMode::Mono)]
     layout: CliLayoutMode,
+
+    /// Vertical line-height metric source (hhea, typo/auto, win)
+    #[arg(long, value_enum, default_value_t = CliLineHeightMode::Hhea)]
+    line_height_mode: CliLineHeightMode,
+
+    /// Optional explicit line height in pixels overriding automatic font metrics
+    #[arg(long)]
+    line_height_px: Option<f32>,
 
     /// Kerning pixel threshold for fallback avoidance in proportional mode
     #[arg(long, default_value_t = DEFAULT_KERN_THRESHOLD_PX)]
@@ -178,6 +207,8 @@ impl RenderArgs {
             size_pt: self.size,
             dpi: self.dpi,
             layout: self.layout.into(),
+            line_height_mode: self.line_height_mode.into(),
+            line_height_px: self.line_height_px,
             kern_threshold: self.kern_threshold,
             preset: self.preset.clone(),
             whitelist: self.whitelist.clone(),

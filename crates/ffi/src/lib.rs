@@ -1,5 +1,6 @@
 use libaaa_core::color::ColorMode;
 use libaaa_core::engine::{Engine, EngineRenderConfig};
+use libaaa_core::font::LineHeightMode;
 use libaaa_core::generator::{LayoutMode, RenderOptions};
 use libaaa_core::shaping::DEFAULT_KERN_THRESHOLD_PX;
 use std::cell::RefCell;
@@ -42,6 +43,15 @@ pub enum LibaaaColorMode {
     Original = 2,
 }
 
+/// C-ABI vertical line-height mode selector (`0 = Hhea`, `1 = Typo`, `2 = Win`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibaaaLineHeightMode {
+    Hhea = 0,
+    Typo = 1,
+    Win = 2,
+}
+
 /// Extended rendering options struct for `libaaa_engine_render_ex`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -66,6 +76,9 @@ pub struct LibaaaRenderOptions {
     pub seed: u64,
     pub preset: *const c_char,
     pub font_name: *const c_char,
+    pub line_height_mode: LibaaaLineHeightMode,
+    /// Optional explicit line height in pixels (`<= 0.0` uses automatic font metrics).
+    pub line_height_px: f32,
 }
 
 /// Returns default `LibaaaRenderOptions` suitable for initializing before overriding fields.
@@ -92,6 +105,8 @@ pub extern "C" fn libaaa_render_options_default() -> LibaaaRenderOptions {
         seed: 0,
         preset: std::ptr::null(),
         font_name: std::ptr::null(),
+        line_height_mode: LibaaaLineHeightMode::Hhea,
+        line_height_px: 0.0,
     }
 }
 
@@ -232,10 +247,23 @@ unsafe fn options_to_engine_config(opts: &LibaaaRenderOptions) -> EngineRenderCo
         LibaaaColorMode::Original => ColorMode::Original,
     };
 
+    let line_height_mode = match opts.line_height_mode {
+        LibaaaLineHeightMode::Hhea => LineHeightMode::Hhea,
+        LibaaaLineHeightMode::Typo => LineHeightMode::Typo,
+        LibaaaLineHeightMode::Win => LineHeightMode::Win,
+    };
+    let line_height_px = if opts.line_height_px.is_finite() && opts.line_height_px > 0.0 {
+        Some(opts.line_height_px)
+    } else {
+        None
+    };
+
     EngineRenderConfig {
         size_pt: opts.size_pt,
         dpi: opts.dpi,
         layout,
+        line_height_mode,
+        line_height_px,
         kern_threshold: opts.kern_threshold,
         preset,
         whitelist: None,
@@ -434,6 +462,8 @@ mod tests {
         assert_eq!(opts.cols, 80);
         assert_eq!(opts.layout, LibaaaLayoutMode::Mono);
         assert_eq!(opts.color_mode, LibaaaColorMode::Compensated);
+        assert_eq!(opts.line_height_mode, LibaaaLineHeightMode::Hhea);
+        assert_eq!(opts.line_height_px, 0.0);
         assert!(!opts.invert);
         assert!(!opts.use_seed);
     }
