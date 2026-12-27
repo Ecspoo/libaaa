@@ -31,6 +31,10 @@ pub struct LibraryInfo {
     pub loaded_count: usize,
     pub cell_width: u32,
     pub cell_height: u32,
+    /// Exact floating-point mean advance width of the aligned monospace glyphs.
+    pub advance_width: f32,
+    /// Exact floating-point line height in pixels (defaults to `cell_height as f32` unless set).
+    pub exact_cell_height: f32,
     pub dominant_ratio: f32,
     pub discarded_count: usize,
     pub min_density: f32,
@@ -46,6 +50,10 @@ pub struct CharacterMatcher {
     pub extractor: FeatureExtractor,
     pub cell_width: u32,
     pub cell_height: u32,
+    /// Exact floating-point advance width of the loaded monospace glyph library.
+    pub advance_width: f32,
+    /// Exact floating-point line height in pixels for aspect-ratio and row-count calculations.
+    pub exact_cell_height: f32,
     pub min_density: f32,
     pub max_density: f32,
 }
@@ -58,8 +66,17 @@ impl CharacterMatcher {
             extractor: FeatureExtractor::new(target_size.0, target_size.1),
             cell_width: target_size.0,
             cell_height: target_size.1,
+            advance_width: target_size.0 as f32,
+            exact_cell_height: target_size.1 as f32,
             min_density: 0.0,
             max_density: 1.0,
+        }
+    }
+
+    /// Records the exact unrounded line height in pixels for accurate mono aspect calculation.
+    pub fn set_exact_cell_height(&mut self, exact_height: f32) {
+        if exact_height.is_finite() && exact_height > 0.0 {
+            self.exact_cell_height = exact_height;
         }
     }
 
@@ -153,8 +170,23 @@ impl CharacterMatcher {
             .unwrap_or(1)
             .max(1);
 
+        let (adv_sum, adv_count) = aligned_glyphs
+            .iter()
+            .filter(|g| g.advance_width.is_finite() && g.advance_width > 0.0)
+            .fold((0.0f64, 0usize), |(s, c), g| {
+                (s + g.advance_width as f64, c + 1)
+            });
+        let advance_width = if adv_count > 0 {
+            (adv_sum / adv_count as f64) as f32
+        } else {
+            cell_width as f32
+        };
+        let exact_cell_height = cell_height as f32;
+
         self.cell_width = cell_width;
         self.cell_height = cell_height;
+        self.advance_width = advance_width;
+        self.exact_cell_height = exact_cell_height;
         self.extractor = FeatureExtractor::new(cell_width, cell_height);
 
         // Pass 1: Extract raw signatures (parallelized when `parallel` feature is enabled)
@@ -225,6 +257,8 @@ impl CharacterMatcher {
             loaded_count: self.library.len(),
             cell_width,
             cell_height,
+            advance_width,
+            exact_cell_height,
             dominant_ratio,
             discarded_count,
             min_density,
@@ -378,6 +412,8 @@ pub struct ProportionalLibraryInfo {
     pub loaded_count: usize,
     pub bucket_count: usize,
     pub cell_height: u32,
+    /// Exact floating-point line height in pixels (defaults to `cell_height as f32` unless set).
+    pub exact_cell_height: f32,
     pub avg_advance_width: f32,
     pub min_advance_width: f32,
     pub max_advance_width: f32,
@@ -413,6 +449,8 @@ pub struct ProportionalStep {
 pub struct ProportionalMatcher {
     pub buckets: Vec<WidthBucket>,
     pub cell_height: u32,
+    /// Exact floating-point line height in pixels for accurate row-count calculation.
+    pub exact_cell_height: f32,
     pub avg_advance_width: f32,
     pub min_advance_width: f32,
     pub max_advance_width: f32,
@@ -432,12 +470,20 @@ impl ProportionalMatcher {
         Self {
             buckets: Vec::new(),
             cell_height: 16,
+            exact_cell_height: 16.0,
             avg_advance_width: 8.0,
             min_advance_width: 4.0,
             max_advance_width: 16.0,
             min_density: 0.0,
             max_density: 1.0,
             shaping: ShapingRules::default(),
+        }
+    }
+
+    /// Records the exact unrounded line height in pixels for accurate proportional row counts.
+    pub fn set_exact_cell_height(&mut self, exact_height: f32) {
+        if exact_height.is_finite() && exact_height > 0.0 {
+            self.exact_cell_height = exact_height;
         }
     }
 
@@ -583,7 +629,9 @@ impl ProportionalMatcher {
             });
         }
 
+        let exact_cell_height = cell_height as f32;
         self.cell_height = cell_height;
+        self.exact_cell_height = exact_cell_height;
         self.avg_advance_width = avg_adv;
         self.min_advance_width = min_adv;
         self.max_advance_width = max_adv;
@@ -595,6 +643,7 @@ impl ProportionalMatcher {
             loaded_count: total_loaded,
             bucket_count: self.buckets.len(),
             cell_height,
+            exact_cell_height,
             avg_advance_width: avg_adv,
             min_advance_width: min_adv,
             max_advance_width: max_adv,

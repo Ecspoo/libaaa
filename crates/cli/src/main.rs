@@ -453,20 +453,23 @@ fn print_library_metrics(metrics: &LibraryMetrics) {
                 eprintln!("warn: {}", w);
             }
             eprintln!(
-                "library: layout=mono glyphs={} cell={}x{}px density={:.3}..{:.3}",
+                "library: layout=mono glyphs={} cell={}x{}px adv={:.2}px lh={:.2}px density={:.3}..{:.3}",
                 info.loaded_count,
                 info.cell_width,
                 info.cell_height,
+                info.advance_width,
+                info.exact_cell_height,
                 info.min_density,
                 info.max_density
             );
         }
         LibraryMetrics::Proportional(info) => {
             eprintln!(
-                "library: layout=proportional buckets={} glyphs={} height={}px adv={:.2}..{:.2}px avg={:.2}px kern={} ligatures={}",
+                "library: layout=proportional buckets={} glyphs={} height={}px lh={:.2}px adv={:.2}..{:.2}px avg={:.2}px kern={} ligatures={}",
                 info.bucket_count,
                 info.loaded_count,
                 info.cell_height,
+                info.exact_cell_height,
                 info.min_advance_width,
                 info.max_advance_width,
                 info.avg_advance_width,

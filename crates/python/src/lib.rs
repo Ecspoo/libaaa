@@ -103,7 +103,7 @@ impl PyStructuredRender {
     }
 
     #[getter]
-    fn cell_height_px(&self) -> u32 {
+    fn cell_height_px(&self) -> f32 {
         self.inner.cell_height_px
     }
 

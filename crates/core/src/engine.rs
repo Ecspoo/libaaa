@@ -626,16 +626,24 @@ impl Engine {
                     cfg.line_height_mode,
                     line_height_px,
                 )?;
+                let px = cfg.size_pt * (cfg.dpi / 72.0);
+                let line_metrics = self.manager.resolve_line_metrics_exact(
+                    px,
+                    cfg.line_height_mode,
+                    line_height_px,
+                )?;
 
                 let built = Arc::new(match cfg.layout {
                     LayoutMode::Mono => {
                         let mut matcher = CharacterMatcher::new((8, 16));
-                        let info = matcher.load_library(glyphs, None, None)?;
+                        let mut info = matcher.load_library(glyphs, None, None)?;
+                        matcher.set_exact_cell_height(line_metrics.exact_line_height_px);
+                        info.exact_cell_height = line_metrics.exact_line_height_px;
                         CachedLibrary::Mono { matcher, info }
                     }
                     LayoutMode::Proportional => {
                         let mut matcher = ProportionalMatcher::new();
-                        let info = matcher.load_library_for_face(
+                        let mut info = matcher.load_library_for_face(
                             &self.font_data,
                             self.face_index,
                             glyphs,
@@ -644,6 +652,8 @@ impl Engine {
                             None,
                             None,
                         )?;
+                        matcher.set_exact_cell_height(line_metrics.exact_line_height_px);
+                        info.exact_cell_height = line_metrics.exact_line_height_px;
                         CachedLibrary::Proportional { matcher, info }
                     }
                 });
@@ -943,7 +953,11 @@ mod tests {
             .render_structured_with_progress(&img, &base_cfg, None)
             .unwrap();
         assert!(!out_hhea.cache_hit);
-        assert_eq!(out_hhea.rendered.cell_height_px, 15);
+        assert!(
+            (out_hhea.rendered.cell_height_px - 14.52).abs() < 0.05,
+            "expected Inter 12px hhea line height ~14.52, got {}",
+            out_hhea.rendered.cell_height_px
+        );
 
         // Repeating identical config hits cache
         let out_hhea_2 = engine
@@ -979,7 +993,7 @@ mod tests {
             .render_structured_with_progress(&img, &tight_cfg, None)
             .unwrap();
         assert!(!out_tight.cache_hit);
-        assert_eq!(out_tight.rendered.cell_height_px, 10);
+        assert!((out_tight.rendered.cell_height_px - 10.0).abs() < 1e-4);
 
         let loose_cfg = EngineRenderConfig {
             line_height_px: Some(20.0),
@@ -989,7 +1003,7 @@ mod tests {
             .render_structured_with_progress(&img, &loose_cfg, None)
             .unwrap();
         assert!(!out_loose.cache_hit);
-        assert_eq!(out_loose.rendered.cell_height_px, 20);
+        assert!((out_loose.rendered.cell_height_px - 20.0).abs() < 1e-4);
         assert!(
             out_tight.rendered.rows > out_loose.rendered.rows,
             "tighter line height ({} rows) must produce more rows than looser ({} rows)",
@@ -1149,6 +1163,97 @@ mod tests {
             "expected wght=700 max_density ({}) > wght=300 ({})",
             max_d(&out_700.library),
             max_d(&out_300.library)
+        );
+    }
+
+    #[test]
+    fn mono_aspect_ratio_uses_exact_advance_width_and_line_height() {
+        let font_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../web/fonts/JetBrainsMono-Regular.ttf");
+        let font_bytes = std::fs::read(&font_path).expect("bundled JetBrainsMono-Regular.ttf");
+
+        let engine = Engine::new(font_bytes).unwrap();
+        let exact_metrics = engine
+            .font_manager()
+            .resolve_line_metrics_exact(12.0, LineHeightMode::Hhea, None)
+            .unwrap();
+
+        let img = DynamicImage::ImageRgb8(image::ImageBuffer::from_pixel(
+            256,
+            256,
+            image::Rgb([128, 128, 128]),
+        ));
+        let cfg = EngineRenderConfig {
+            size_pt: 12.0,
+            dpi: 72.0,
+            layout: LayoutMode::Mono,
+            line_height_mode: LineHeightMode::Hhea,
+            line_height_px: None,
+            preset: Some("ascii".to_string()),
+            render: RenderOptions {
+                cols: 64,
+                temp: 0.0,
+                seed: Some(7),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let out = engine
+            .render_structured_with_progress(&img, &cfg, None)
+            .unwrap();
+
+        let LibraryMetrics::Mono(info) = out.library else {
+            panic!("expected Mono library metrics");
+        };
+
+        // JetBrains Mono at 12px has advance_width = 7.20px (ceiled bitmap cell_width = 8px)
+        assert_eq!(info.cell_width, 8);
+        assert!(
+            (info.advance_width - 7.2).abs() < 0.05,
+            "expected advance_width ~7.2, got {}",
+            info.advance_width
+        );
+        assert!(
+            (info.exact_cell_height - exact_metrics.exact_line_height_px).abs() < 1e-4,
+            "expected exact_cell_height {}, got {}",
+            exact_metrics.exact_line_height_px,
+            info.exact_cell_height
+        );
+
+        let expected_rows =
+            (64.0 * info.advance_width / info.exact_cell_height).round() as u32;
+        let old_ceiled_rows =
+            (64.0 * info.cell_width as f32 / info.cell_height as f32).round() as u32;
+        assert_eq!(out.rendered.rows, expected_rows);
+        assert!(
+            out.rendered.rows < old_ceiled_rows,
+            "exact mono rows ({}) should be fewer than old ceiled rows ({})",
+            out.rendered.rows,
+            old_ceiled_rows
+        );
+
+        let expected_width = 64.0 * info.advance_width;
+        assert!(
+            (out.rendered.target_width_px - expected_width).abs() < 0.1,
+            "expected target_width_px ~{}, got {}",
+            expected_width,
+            out.rendered.target_width_px
+        );
+        assert!(
+            (out.rendered.cell_height_px - info.exact_cell_height).abs() < 1e-4,
+            "expected cell_height_px {}, got {}",
+            info.exact_cell_height,
+            out.rendered.cell_height_px
+        );
+
+        // Resulting rendered aspect ratio on a square image must stay within 2% of 1:1
+        let rendered_aspect =
+            (out.rendered.rows as f32 * out.rendered.cell_height_px) / out.rendered.target_width_px;
+        assert!(
+            (rendered_aspect - 1.0).abs() < 0.02,
+            "expected rendered aspect ~1.0, got {}",
+            rendered_aspect
         );
     }
 }

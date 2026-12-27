@@ -89,6 +89,17 @@ pub struct FontLoadOptions {
     pub variations: Vec<FontVariation>,
 }
 
+/// Resolved vertical line-height metrics in pixels for a font face at a specific pixel size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedLineMetrics {
+    /// Rounded integer cell height (`>= 1`) used for glyph rasterization and feature grids.
+    pub cell_height: usize,
+    /// Exact floating-point line height (`>= 1.0`) used for accurate row-count and aspect math.
+    pub exact_line_height_px: f32,
+    /// Baseline Y coordinate in pixels from the top of the `cell_height` raster cell.
+    pub baseline_y: f32,
+}
+
 /// Strategy used to compute the vertical line height (`cell_height`) from font metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LineHeightMode {
@@ -717,14 +728,18 @@ impl FontManager {
         }
     }
 
-    /// Resolves `(cell_height, baseline_y)` in pixels for the given pixel font size,
-    /// `LineHeightMode`, and optional explicit host `line_height_px` override.
-    pub fn resolve_line_metrics(
+    /// Resolves integer `cell_height`, exact floating-point `exact_line_height_px`, and
+    /// `baseline_y` in pixels for the given pixel font size, `LineHeightMode`, and optional
+    /// explicit host `line_height_px` override.
+    pub fn resolve_line_metrics_exact(
         &self,
         px: f32,
         mode: LineHeightMode,
         line_height_px: Option<f32>,
-    ) -> Result<(usize, f32), String> {
+    ) -> Result<ResolvedLineMetrics, String> {
+        if !px.is_finite() || px <= 0.0 {
+            return Err(format!("Invalid pixel font size: {}", px));
+        }
         let font = self.font_ref()?;
         let upem = font
             .head()
@@ -817,15 +832,37 @@ impl FontManager {
             if !custom_lh.is_finite() || custom_lh <= 0.0 {
                 return Err(format!("Invalid line_height_px: {}", custom_lh));
             }
-            let cell_height = custom_lh.round().max(1.0) as usize;
+            let exact_line_height_px = custom_lh.max(1.0);
+            let cell_height = exact_line_height_px.round() as usize;
             let baseline_y = ascent + (cell_height as f32 - (ascent - descent)) * 0.5;
-            return Ok((cell_height, baseline_y));
+            return Ok(ResolvedLineMetrics {
+                cell_height,
+                exact_line_height_px,
+                baseline_y,
+            });
         }
 
-        // Using round() instead of ceil() matches the layout engines of Figma/Blink
-        let cell_height = (ascent - descent + line_gap).round().max(1.0) as usize;
+        // Using round() instead of ceil() matches the layout engines of Figma/Blink for raster cells
+        let exact_line_height_px = (ascent - descent + line_gap).max(1.0);
+        let cell_height = exact_line_height_px.round() as usize;
         let baseline_y = ascent + (line_gap * 0.5);
-        Ok((cell_height, baseline_y))
+        Ok(ResolvedLineMetrics {
+            cell_height,
+            exact_line_height_px,
+            baseline_y,
+        })
+    }
+
+    /// Resolves `(cell_height, baseline_y)` in pixels for the given pixel font size,
+    /// `LineHeightMode`, and optional explicit host `line_height_px` override.
+    pub fn resolve_line_metrics(
+        &self,
+        px: f32,
+        mode: LineHeightMode,
+        line_height_px: Option<f32>,
+    ) -> Result<(usize, f32), String> {
+        let m = self.resolve_line_metrics_exact(px, mode, line_height_px)?;
+        Ok((m.cell_height, m.baseline_y))
     }
 
     /// Rasterizes all non-control, non-PUA, non-zero-width Unicode characters in the font face.
@@ -1078,6 +1115,18 @@ pub(crate) mod tests {
         assert_eq!(h_hhea, 15);
         assert_eq!(h_typo, 15);
         assert!(b_hhea > 0.0 && b_hhea < h_hhea as f32);
+
+        let exact_hhea = mgr
+            .resolve_line_metrics_exact(12.0, LineHeightMode::Hhea, None)
+            .unwrap();
+        assert_eq!(exact_hhea.cell_height, 15);
+        assert!((exact_hhea.exact_line_height_px - 14.52).abs() < 0.05);
+
+        let exact_frac = mgr
+            .resolve_line_metrics_exact(12.0, LineHeightMode::Hhea, Some(14.5))
+            .unwrap();
+        assert_eq!(exact_frac.cell_height, 15);
+        assert!((exact_frac.exact_line_height_px - 14.5).abs() < 1e-5);
 
         // Explicit host line_height_px overrides cell_height and shifts baseline symmetrically
         let (h_tight, b_tight) = mgr

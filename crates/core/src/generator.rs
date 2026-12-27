@@ -92,10 +92,10 @@ pub struct StructuredRender {
     pub rows: u32,
     /// Total rendered glyph count excluding newlines.
     pub char_count: u32,
-    /// Target row width in pixels (`cols * cell_width` for mono, `target_width_px` for proportional).
+    /// Target row width in pixels (`cols * advance_width` for mono, `target_width_px` for proportional).
     pub target_width_px: f32,
-    /// Line cell height in pixels at the requested font size and DPI.
-    pub cell_height_px: u32,
+    /// Exact floating-point line height in pixels at the requested font size and DPI.
+    pub cell_height_px: f32,
 }
 
 /// Diagnostics reported after a proportional rendering pass.
@@ -107,6 +107,38 @@ pub struct ProportionalRenderStats {
     pub min_row_width_px: f32,
     pub max_row_width_px: f32,
     pub kern_fallbacks: usize,
+}
+
+fn resolve_mono_layout_metrics(
+    matcher: &CharacterMatcher,
+    cell_width: u32,
+    cell_height: u32,
+) -> (f32, f32) {
+    let eff_w = if cell_width == matcher.cell_width
+        && matcher.advance_width.is_finite()
+        && matcher.advance_width > 0.0
+    {
+        matcher.advance_width
+    } else {
+        cell_width as f32
+    };
+    let eff_h = if cell_height == matcher.cell_height
+        && matcher.exact_cell_height.is_finite()
+        && matcher.exact_cell_height > 0.0
+    {
+        matcher.exact_cell_height
+    } else {
+        cell_height as f32
+    };
+    (eff_w, eff_h)
+}
+
+fn resolve_proportional_line_height(matcher: &ProportionalMatcher) -> f32 {
+    if matcher.exact_cell_height.is_finite() && matcher.exact_cell_height > 0.0 {
+        matcher.exact_cell_height
+    } else {
+        matcher.cell_height as f32
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -128,12 +160,8 @@ pub(crate) fn render_mono_structured_with_progress(
         0.0,
         on_progress,
     );
-    format_structured(
-        &grid,
-        opts.use_color,
-        opts.cols as f32 * cell_width as f32,
-        cell_height,
-    )
+    let (eff_w, eff_h) = resolve_mono_layout_metrics(matcher, cell_width, cell_height);
+    format_structured(&grid, opts.use_color, opts.cols as f32 * eff_w, eff_h)
 }
 
 pub(crate) fn render_proportional_structured_with_progress(
@@ -147,7 +175,7 @@ pub(crate) fn render_proportional_structured_with_progress(
         &grid,
         opts.use_color,
         stats.target_width_px,
-        matcher.cell_height,
+        resolve_proportional_line_height(matcher),
     );
     (structured, stats)
 }
@@ -521,7 +549,8 @@ fn render_mono_grid(
         return Vec::new();
     }
 
-    let cell_aspect = cell_width as f32 / cell_height as f32;
+    let (eff_w, eff_h) = resolve_mono_layout_metrics(matcher, cell_width, cell_height);
+    let cell_aspect = eff_w / eff_h;
     let img_aspect = img_height as f32 / img_width as f32;
     let rows = (opts.cols as f32 * img_aspect * cell_aspect)
         .round()
@@ -746,13 +775,14 @@ fn render_proportional_grid(
     }
 
     let cell_h = matcher.cell_height;
+    let eff_cell_h = resolve_proportional_line_height(matcher);
     let target_width_px = (opts.cols as f32 * matcher.avg_advance_width)
         .round()
         .max(matcher.min_advance_width.ceil().max(1.0));
     let target_w_u32 = target_width_px as u32;
 
     let img_aspect = img_height as f32 / img_width as f32;
-    let rows = ((target_width_px * img_aspect) / cell_h as f32)
+    let rows = ((target_width_px * img_aspect) / eff_cell_h)
         .round()
         .max(1.0) as u32;
 
@@ -1168,7 +1198,7 @@ fn format_structured(
     grid: &[Vec<RenderedCell>],
     use_color: bool,
     target_width_px: f32,
-    cell_height_px: u32,
+    cell_height_px: f32,
 ) -> StructuredRender {
     let rows = grid.len() as u32;
     let total_chars: usize = grid.iter().map(Vec::len).sum();
@@ -1681,7 +1711,7 @@ mod tests {
                 RenderedCell { ch: ' ', r: 0, g: 0, b: 0 },
             ],
         ];
-        let s = format_structured(&grid, true, 64.0, 16);
+        let s = format_structured(&grid, true, 64.0, 16.0);
         assert_eq!(s.text, " A B\nC\u{1F600}D ");
         assert_eq!(s.rows, 2);
         assert_eq!(s.char_count, 8);
@@ -1697,7 +1727,7 @@ mod tests {
             ]
         );
 
-        let mono = format_structured(&grid, false, 64.0, 16);
+        let mono = format_structured(&grid, false, 64.0, 16.0);
         assert!(mono.runs.is_empty());
         assert_eq!(mono.text, s.text);
     }

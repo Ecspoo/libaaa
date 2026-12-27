@@ -156,7 +156,7 @@ impl WasmStructuredRender {
         self.inner.target_width_px
     }
 
-    pub fn cell_height_px(&self) -> u32 {
+    pub fn cell_height_px(&self) -> f32 {
         self.inner.cell_height_px
     }
 
