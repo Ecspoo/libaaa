@@ -442,7 +442,7 @@ impl ProportionalMatcher {
     }
 
     /// Builds width-bucketed KD-Trees for arbitrary proportional fonts and extracts OpenType
-    /// `GPOS`/`kern` kerning pairs and `GSUB` ligature rules from `font_data`.
+    /// `GPOS`/`kern` kerning pairs and `GSUB` ligature rules from face `0` of `font_data`.
     pub fn load_library(
         &mut self,
         font_data: &[u8],
@@ -452,9 +452,24 @@ impl ProportionalMatcher {
         whitelist: Option<&str>,
         blacklist: Option<&str>,
     ) -> Result<ProportionalLibraryInfo, String> {
+        self.load_library_for_face(font_data, 0, glyphs, font_size, dpi, whitelist, blacklist)
+    }
+
+    /// Builds width-bucketed KD-Trees and extracts OpenType shaping rules from `face_index`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_library_for_face(
+        &mut self,
+        font_data: &[u8],
+        face_index: u32,
+        glyphs: Vec<RasterizedGlyph>,
+        font_size: f32,
+        dpi: f32,
+        whitelist: Option<&str>,
+        blacklist: Option<&str>,
+    ) -> Result<ProportionalLibraryInfo, String> {
         let filtered = filter_proportional_glyphs(glyphs, whitelist, blacklist)?;
         let chars: Vec<char> = filtered.iter().map(|g| g.character).collect();
-        let rules = ShapingRules::from_font(font_data, &chars, font_size, dpi);
+        let rules = ShapingRules::from_font_face(font_data, face_index, &chars, font_size, dpi);
         self.load_library_with_rules(filtered, rules)
     }
 

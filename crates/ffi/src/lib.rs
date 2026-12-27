@@ -1,6 +1,9 @@
 use libaaa_core::color::ColorMode;
 use libaaa_core::engine::{Engine, EngineRenderConfig};
-use libaaa_core::font::LineHeightMode;
+use libaaa_core::font::{
+    extract_font_face as core_extract_font_face, inspect_font as core_inspect_font,
+    parse_variations, FontLoadOptions, LineHeightMode,
+};
 use libaaa_core::generator::{LayoutMode, RenderOptions};
 use libaaa_core::shaping::DEFAULT_KERN_THRESHOLD_PX;
 use std::cell::RefCell;
@@ -124,21 +127,60 @@ pub extern "C" fn libaaa_last_error() -> *const c_char {
     })
 }
 
-/// Creates a new NativeEngine instance from raw font bytes.
+/// Creates a new NativeEngine instance from raw font bytes (face 0, default variations).
 /// The caller is responsible for freeing the engine using `libaaa_engine_free`.
 ///
 /// # Safety
 /// `font_data` must either be null or point to a valid readable buffer of at least `len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn libaaa_engine_new(font_data: *const u8, len: usize) -> *mut NativeEngine {
+    libaaa_engine_new_ex(font_data, len, 0, std::ptr::null())
+}
+
+/// Creates a new NativeEngine selecting a specific `face_index` (for TTC/OTC collections) and
+/// optional variable-font coordinates C string (e.g. `"wght=700,wdth=100"`, or `NULL` for defaults).
+/// The caller is responsible for freeing the engine using `libaaa_engine_free`.
+///
+/// # Safety
+/// `font_data` must either be null or point to a valid readable buffer of at least `len` bytes.
+/// `variations` must either be null or a valid null-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn libaaa_engine_new_ex(
+    font_data: *const u8,
+    len: usize,
+    face_index: u32,
+    variations: *const c_char,
+) -> *mut NativeEngine {
     let res = catch_unwind(AssertUnwindSafe(|| {
         clear_last_error();
         if font_data.is_null() || len == 0 {
             set_last_error("font_data is null or empty");
             return std::ptr::null_mut();
         }
+        let var_str = if variations.is_null() {
+            ""
+        } else {
+            match CStr::from_ptr(variations).to_str() {
+                Ok(s) => s,
+                Err(e) => {
+                    set_last_error(format!("invalid UTF-8 in variations: {}", e));
+                    return std::ptr::null_mut();
+                }
+            }
+        };
+        let parsed_vars = match parse_variations(var_str) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error(e);
+                return std::ptr::null_mut();
+            }
+        };
         let font_bytes = std::slice::from_raw_parts(font_data, len);
-        match Engine::new(font_bytes.to_vec()) {
+        let opts = FontLoadOptions {
+            face_index,
+            variations: parsed_vars,
+        };
+        match Engine::with_options(font_bytes.to_vec(), opts) {
             Ok(engine) => Box::into_raw(Box::new(NativeEngine { engine })),
             Err(e) => {
                 set_last_error(e);
@@ -150,10 +192,180 @@ pub unsafe extern "C" fn libaaa_engine_new(font_data: *const u8, len: usize) -> 
     match res {
         Ok(ptr) => ptr,
         Err(_) => {
-            set_last_error("internal panic in libaaa_engine_new");
+            set_last_error("internal panic in libaaa_engine_new_ex");
             std::ptr::null_mut()
         }
     }
+}
+
+/// Updates active variable-font coordinates in-place (e.g. `"wght=700"` or `NULL`/empty for defaults).
+/// Returns `true` on success, or `false` on error (inspect `libaaa_last_error()`).
+///
+/// # Safety
+/// `engine` must be a valid mutable `NativeEngine` pointer (not concurrently accessed by another thread),
+/// and `variations` must either be null or a valid null-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn libaaa_engine_set_variations(
+    engine: *mut NativeEngine,
+    variations: *const c_char,
+) -> bool {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
+        if engine.is_null() {
+            set_last_error("engine pointer is null");
+            return false;
+        }
+        let var_str = if variations.is_null() {
+            ""
+        } else {
+            match CStr::from_ptr(variations).to_str() {
+                Ok(s) => s,
+                Err(e) => {
+                    set_last_error(format!("invalid UTF-8 in variations: {}", e));
+                    return false;
+                }
+            }
+        };
+        let parsed_vars = match parse_variations(var_str) {
+            Ok(v) => v,
+            Err(e) => {
+                set_last_error(e);
+                return false;
+            }
+        };
+        let engine = &mut *engine;
+        match engine.engine.set_variations(parsed_vars) {
+            Ok(()) => true,
+            Err(e) => {
+                set_last_error(e);
+                false
+            }
+        }
+    }));
+
+    match res {
+        Ok(ok) => ok,
+        Err(_) => {
+            set_last_error("internal panic in libaaa_engine_set_variations");
+            false
+        }
+    }
+}
+
+/// Returns `true` when the loaded font face & variation instance is functionally monospaced.
+///
+/// # Safety
+/// `engine` must either be null or a valid `NativeEngine` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn libaaa_engine_is_monospace(engine: *const NativeEngine) -> bool {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
+        if engine.is_null() {
+            set_last_error("engine pointer is null");
+            return false;
+        }
+        (*engine).engine.is_monospace()
+    }));
+    res.unwrap_or(false)
+}
+
+/// Inspects a standalone TTF/OTF or TTC/OTC font collection and returns a JSON C string, or `NULL`
+/// on error. The caller MUST free the returned string using `libaaa_string_free`.
+///
+/// # Safety
+/// `font_data` must either be null or point to a valid readable buffer of at least `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn libaaa_inspect_font(font_data: *const u8, len: usize) -> *mut c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
+        if font_data.is_null() || len == 0 {
+            set_last_error("font_data is null or empty");
+            return std::ptr::null_mut();
+        }
+        let bytes = std::slice::from_raw_parts(font_data, len);
+        let json = match core_inspect_font(bytes) {
+            Ok(info) => info.to_json(),
+            Err(e) => {
+                set_last_error(e);
+                return std::ptr::null_mut();
+            }
+        };
+        match CString::new(json) {
+            Ok(c_str) => c_str.into_raw(),
+            Err(e) => {
+                set_last_error(format!("json contained interior NUL byte: {}", e));
+                std::ptr::null_mut()
+            }
+        }
+    }));
+
+    match res {
+        Ok(ptr) => ptr,
+        Err(_) => {
+            set_last_error("internal panic in libaaa_inspect_font");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Extracts a single face at `face_index` from a TTC/OTC collection into a newly allocated
+/// standalone TTF/OTF byte buffer, writing its byte length to `out_len`. Returns `NULL` on error.
+/// The caller MUST free the returned buffer using `libaaa_bytes_free(ptr, len)`.
+///
+/// # Safety
+/// `font_data` must be readable for `len` bytes and `out_len` must be a valid writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn libaaa_extract_font_face(
+    font_data: *const u8,
+    len: usize,
+    face_index: u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
+        if !out_len.is_null() {
+            *out_len = 0;
+        }
+        if font_data.is_null() || len == 0 || out_len.is_null() {
+            set_last_error("font_data or out_len is null or empty");
+            return std::ptr::null_mut();
+        }
+        let bytes = std::slice::from_raw_parts(font_data, len);
+        match core_extract_font_face(bytes, face_index) {
+            Ok(extracted) => {
+                let boxed = extracted.into_boxed_slice();
+                *out_len = boxed.len();
+                Box::into_raw(boxed) as *mut u8
+            }
+            Err(e) => {
+                set_last_error(e);
+                std::ptr::null_mut()
+            }
+        }
+    }));
+
+    match res {
+        Ok(ptr) => ptr,
+        Err(_) => {
+            set_last_error("internal panic in libaaa_extract_font_face");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Frees a byte buffer previously returned by `libaaa_extract_font_face`.
+///
+/// # Safety
+/// `ptr` and `len` must match a buffer returned by `libaaa_extract_font_face` that has not already
+/// been freed (passing null or `len == 0` is a safe no-op).
+#[no_mangle]
+pub unsafe extern "C" fn libaaa_bytes_free(ptr: *mut u8, len: usize) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !ptr.is_null() && len > 0 {
+            let slice_ptr = std::ptr::slice_from_raw_parts_mut(ptr, len);
+            let _ = Box::from_raw(slice_ptr);
+        }
+    }));
 }
 
 /// Frees a NativeEngine instance.
@@ -442,6 +654,45 @@ mod tests {
             // Freeing null pointers is a safe no-op
             libaaa_engine_free(std::ptr::null_mut());
             libaaa_string_free(std::ptr::null_mut());
+            libaaa_bytes_free(std::ptr::null_mut(), 0);
+            assert!(!libaaa_engine_set_variations(std::ptr::null_mut(), std::ptr::null()));
+            assert!(libaaa_inspect_font(std::ptr::null(), 0).is_null());
+            let mut out_len = 0usize;
+            assert!(libaaa_extract_font_face(std::ptr::null(), 0, 0, &mut out_len).is_null());
+        }
+    }
+
+    #[test]
+    fn inspect_extract_and_new_ex_work_on_bundled_font() {
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../web/fonts/Inter-Regular.ttf");
+        let bytes = std::fs::read(&p).expect("bundled Inter-Regular.ttf");
+
+        unsafe {
+            let json_ptr = libaaa_inspect_font(bytes.as_ptr(), bytes.len());
+            assert!(!json_ptr.is_null());
+            let json = CStr::from_ptr(json_ptr).to_str().unwrap().to_string();
+            libaaa_string_free(json_ptr);
+            assert!(json.contains("Inter"));
+
+            let mut out_len = 0usize;
+            let extracted_ptr =
+                libaaa_extract_font_face(bytes.as_ptr(), bytes.len(), 0, &mut out_len);
+            assert!(!extracted_ptr.is_null());
+            assert_eq!(out_len, bytes.len());
+
+            let vars = CString::new("wght=700").unwrap();
+            let engine = libaaa_engine_new_ex(extracted_ptr, out_len, 0, vars.as_ptr());
+            assert!(!engine.is_null());
+            assert!(!libaaa_engine_is_monospace(engine));
+            assert!(libaaa_engine_set_variations(engine, std::ptr::null()));
+
+            let bad_vars = CString::new("invalid_spec").unwrap();
+            assert!(!libaaa_engine_set_variations(engine, bad_vars.as_ptr()));
+            assert!(!libaaa_last_error().is_null());
+
+            libaaa_engine_free(engine);
+            libaaa_bytes_free(extracted_ptr, out_len);
         }
     }
 

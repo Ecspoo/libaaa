@@ -2,9 +2,14 @@ use libaaa_core::animation::DEFAULT_TEMPORAL_THRESHOLD;
 use libaaa_core::engine::{
     parse_color_mode, parse_layout_mode, parse_line_height_mode, Engine, EngineRenderConfig,
 };
+use libaaa_core::font::{
+    extract_font_face as core_extract_font_face, inspect_font as core_inspect_font,
+    parse_variations, FontLoadOptions,
+};
 use libaaa_core::generator::{RenderOptions, StructuredRender};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 
 #[allow(clippy::too_many_arguments)]
 fn build_engine_config(
@@ -121,12 +126,32 @@ struct PythonEngine {
 #[pymethods]
 impl PythonEngine {
     #[new]
-    fn new(font_bytes: Vec<u8>) -> PyResult<Self> {
-        let engine = Engine::new(font_bytes).map_err(PyValueError::new_err)?;
+    #[pyo3(signature = (font_bytes, face_index = 0, variations = ""))]
+    fn new(font_bytes: Vec<u8>, face_index: u32, variations: &str) -> PyResult<Self> {
+        let parsed_vars = parse_variations(variations).map_err(PyValueError::new_err)?;
+        let opts = FontLoadOptions {
+            face_index,
+            variations: parsed_vars,
+        };
+        let engine = Engine::with_options(font_bytes, opts).map_err(PyValueError::new_err)?;
         Ok(Self { engine })
     }
 
-    /// Returns True when the loaded font has uniform monospace advance widths.
+    /// Updates active OpenType variation coordinates in-place (e.g. "wght=700,wdth=100" or "").
+    #[pyo3(signature = (variations = ""))]
+    fn set_variations(&mut self, variations: &str) -> PyResult<()> {
+        let parsed_vars = parse_variations(variations).map_err(PyValueError::new_err)?;
+        self.engine
+            .set_variations(parsed_vars)
+            .map_err(PyValueError::new_err)
+    }
+
+    /// Returns the active face index inside a TTC/OTC collection (0 for standalone fonts).
+    fn face_index(&self) -> u32 {
+        self.engine.face_index()
+    }
+
+    /// Returns True when the loaded font face & variation instance has uniform monospace advance widths.
     fn is_monospace(&self) -> bool {
         self.engine.is_monospace()
     }
@@ -471,10 +496,31 @@ impl PythonEngine {
     }
 }
 
+/// Inspects a standalone TTF/OTF or TTC/OTC font collection and returns JSON metadata.
+#[pyfunction]
+fn inspect_font(font_bytes: &[u8]) -> PyResult<String> {
+    let info = core_inspect_font(font_bytes).map_err(PyValueError::new_err)?;
+    Ok(info.to_json())
+}
+
+/// Extracts a single face at `face_index` from a TTC/OTC font collection into standalone TTF/OTF bytes.
+#[pyfunction]
+fn extract_font_face<'py>(
+    py: Python<'py>,
+    font_bytes: &[u8],
+    face_index: u32,
+) -> PyResult<&'py PyBytes> {
+    let extracted =
+        core_extract_font_face(font_bytes, face_index).map_err(PyValueError::new_err)?;
+    Ok(PyBytes::new(py, &extracted))
+}
+
 /// The `libaaa` Python native extension module.
 #[pymodule]
 fn libaaa(_py: Python, m: &PyModule) -> PyResult<()> {
     m.add_class::<PythonEngine>()?;
     m.add_class::<PyStructuredRender>()?;
+    m.add_function(wrap_pyfunction!(inspect_font, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_font_face, m)?)?;
     Ok(())
 }

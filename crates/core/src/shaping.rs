@@ -39,15 +39,27 @@ impl Default for ShapingRules {
 
 impl ShapingRules {
     /// Extracts `GPOS` pair kerning (falling back to legacy `kern` table when `GPOS` has no
-    /// `kern` feature) and `GSUB` default ligatures (`liga`, `clig`, `rlig`) from raw font bytes
-    /// for the specified character set at `(font_size, dpi)`.
+    /// `kern` feature) and `GSUB` default ligatures (`liga`, `clig`, `rlig`) from face `0` of
+    /// raw font bytes for the specified character set at `(font_size, dpi)`.
     pub fn from_font(font_data: &[u8], chars: &[char], font_size: f32, dpi: f32) -> Self {
+        Self::from_font_face(font_data, 0, chars, font_size, dpi)
+    }
+
+    /// Extracts `GPOS`/`kern` kerning and `GSUB` ligatures from a specific `face_index` inside
+    /// a standalone font or TTC/OTC collection.
+    pub fn from_font_face(
+        font_data: &[u8],
+        face_index: u32,
+        chars: &[char],
+        font_size: f32,
+        dpi: f32,
+    ) -> Self {
         let mut rules = Self::default();
         if font_data.is_empty() || chars.is_empty() || !font_size.is_finite() || !dpi.is_finite() {
             return rules;
         }
 
-        let face = match Face::from_slice(font_data, 0) {
+        let face = match Face::from_slice(font_data, face_index) {
             Ok(f) => f,
             Err(_) => return rules,
         };

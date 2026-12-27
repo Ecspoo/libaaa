@@ -3,7 +3,10 @@ use libaaa_core::engine::{
     parse_color_mode, parse_layout_mode, parse_line_height_mode, AnimationOutput, Engine,
     EngineRenderConfig,
 };
-use libaaa_core::font::LineHeightMode;
+use libaaa_core::font::{
+    extract_font_face as core_extract_font_face, inspect_font as core_inspect_font,
+    parse_variations, FontLoadOptions, LineHeightMode,
+};
 use libaaa_core::generator::{RenderOptions, StructuredRender};
 use wasm_bindgen::prelude::*;
 
@@ -98,6 +101,21 @@ impl WasmSourceFrames {
     pub fn frame_rgba(&self, index: usize) -> Option<Vec<u8>> {
         self.frames.get(index).cloned()
     }
+}
+
+/// Inspects a standalone TTF/OTF or TTC/OTC font collection and returns JSON metadata
+/// (`{ isCollection, faces: [{ index, family, style, isMonospace, isVariable, axes, namedInstances }] }`).
+#[wasm_bindgen]
+pub fn inspect_font(font_bytes: &[u8]) -> Result<String, JsValue> {
+    let info = core_inspect_font(font_bytes).map_err(|e| JsValue::from_str(&e))?;
+    Ok(info.to_json())
+}
+
+/// Extracts a single face at `face_index` from a TTC/OTC font collection into a standalone
+/// `.ttf`/`.otf` byte buffer suitable for browser `FontFace` loading or caching.
+#[wasm_bindgen]
+pub fn extract_font_face(font_bytes: &[u8], face_index: u32) -> Result<Vec<u8>, JsValue> {
+    core_extract_font_face(font_bytes, face_index).map_err(|e| JsValue::from_str(&e))
 }
 
 /// Decodes all composited RGBA frames of an animated GIF/APNG/WebP, optionally capping the
@@ -207,7 +225,38 @@ impl WasmEngine {
         Ok(Self { engine })
     }
 
-    /// Returns `true` when the loaded font has uniform monospace advance widths.
+    /// Creates a `WasmEngine` selecting a specific `face_index` inside a TTC/OTC collection and
+    /// optional variable-font coordinates formatted as `"wght=700,wdth=100"` (empty for defaults).
+    pub fn from_options(
+        font_bytes: &[u8],
+        face_index: u32,
+        variations: &str,
+    ) -> Result<WasmEngine, JsValue> {
+        let parsed_vars = parse_variations(variations).map_err(|e| JsValue::from_str(&e))?;
+        let opts = FontLoadOptions {
+            face_index,
+            variations: parsed_vars,
+        };
+        let engine = Engine::with_options(font_bytes.to_vec(), opts)
+            .map_err(|e| JsValue::from_str(&e))?;
+        Ok(Self { engine })
+    }
+
+    /// Updates active variable-font axis coordinates in-place (e.g. `"wght=700"` or `""` for defaults)
+    /// without re-transferring font bytes across the JS/WASM boundary.
+    pub fn set_variations(&mut self, variations: &str) -> Result<(), JsValue> {
+        let parsed_vars = parse_variations(variations).map_err(|e| JsValue::from_str(&e))?;
+        self.engine
+            .set_variations(parsed_vars)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    /// Returns the active face index inside a TTC/OTC collection (`0` for standalone fonts).
+    pub fn face_index(&self) -> u32 {
+        self.engine.face_index()
+    }
+
+    /// Returns `true` when the loaded font face & variation instance has uniform monospace advance widths.
     pub fn is_monospace(&self) -> bool {
         self.engine.is_monospace()
     }

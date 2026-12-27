@@ -21,15 +21,16 @@ categories = ["multimedia::images", "graphics", "command-line-utilities"]
 libaaa-core = { path = "crates/core" }
 base64 = "0.21"
 clap = { version = "4", features = ["derive"] }
-fontdue = "0.7"
 getrandom = { version = "0.2", features = ["js"] }
 image = { version = "0.24", default-features = false }
 kdtree = "0.7"
 pyo3 = { version = "0.18", features = ["extension-module"] }
 rand = "0.8"
 rayon = "1.10"
+skrifa = { version = "0.50", default-features = false, features = ["std"] }
 ttf-parser = "0.15"
 wasm-bindgen = "0.2"
+zeno = "0.1"
 
 [profile.release]
 lto = "thin"

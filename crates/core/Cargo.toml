@@ -14,7 +14,8 @@ default = []
 parallel = ["dep:rayon"]
 
 [dependencies]
-fontdue.workspace = true
+skrifa.workspace = true
+zeno.workspace = true
 ttf-parser.workspace = true
 image = { workspace = true, default-features = false, features = [
     "gif",

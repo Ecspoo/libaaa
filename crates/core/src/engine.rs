@@ -3,7 +3,10 @@ use crate::animation::{
 };
 use crate::color::ColorMode;
 use crate::decode::decode_image_bytes;
-use crate::font::{FontManager, LineHeightMode};
+use crate::font::{
+    extract_font_face, FontLoadOptions, FontManager, FontVariation, LineHeightMode,
+};
+use std::borrow::Cow;
 use crate::generator::{
     render_mono_frame_body, render_mono_html_with_progress, render_mono_structured_with_progress,
     render_mono_text_with_progress, render_proportional_frame_body,
@@ -104,6 +107,7 @@ struct CacheKey {
     dpi_bits: u32,
     line_height_mode: LineHeightMode,
     line_height_px_bits: Option<u32>,
+    variations: Vec<([u8; 4], u32)>,
     whitelist: Option<String>,
     blacklist: Option<String>,
 }
@@ -124,20 +128,42 @@ enum CachedLibrary {
 /// Maintains a bounded LRU cache of immutable `Arc`-wrapped glyph libraries so repeated and
 /// concurrent `render()` calls run lock-free after cache lookup.
 pub struct Engine {
-    font_data: Vec<u8>,
+    font_data: Arc<[u8]>,
+    face_index: u32,
     manager: FontManager,
     cache: Mutex<Vec<(CacheKey, Arc<CachedLibrary>)>>,
 }
 
 impl Engine {
+    /// Creates an engine loading face `0` with default variation coordinates.
     pub fn new(font_data: Vec<u8>) -> Result<Self, String> {
-        let manager =
-            FontManager::new(&font_data).map_err(|e| format!("failed to parse font: {}", e))?;
+        Self::with_options(font_data, FontLoadOptions::default())
+    }
+
+    /// Creates an engine loading a specific `face_index` (for TTC/OTC collections) and optional
+    /// OpenType variation coordinates (for variable fonts).
+    pub fn with_options(font_data: Vec<u8>, options: FontLoadOptions) -> Result<Self, String> {
+        let shared: Arc<[u8]> = Arc::from(font_data);
+        let manager = FontManager::from_arc(Arc::clone(&shared), &options)
+            .map_err(|e| format!("failed to parse font: {}", e))?;
         Ok(Self {
-            font_data,
+            font_data: shared,
+            face_index: options.face_index,
             manager,
             cache: Mutex::new(Vec::with_capacity(MAX_CACHE_ENTRIES)),
         })
+    }
+
+    /// Returns the active face index inside a TTC/OTC collection (`0` for standalone fonts).
+    pub fn face_index(&self) -> u32 {
+        self.face_index
+    }
+
+    /// Updates active OpenType variation coordinates in-place without reloading font bytes.
+    /// Cached glyph libraries remain keyed by canonical variation coordinates so switching back
+    /// to a previously rendered weight hits the LRU cache directly.
+    pub fn set_variations(&mut self, variations: Vec<FontVariation>) -> Result<(), String> {
+        self.manager.set_variations(&variations)
     }
 
     pub fn is_monospace(&self) -> bool {
@@ -146,6 +172,15 @@ impl Engine {
 
     pub fn font_manager(&self) -> &FontManager {
         &self.manager
+    }
+
+    fn embeddable_font_bytes(&self, embed: bool) -> Cow<'_, [u8]> {
+        if embed && self.font_data.starts_with(b"ttcf") {
+            if let Ok(extracted) = extract_font_face(&self.font_data, self.face_index) {
+                return Cow::Owned(extracted);
+            }
+        }
+        Cow::Borrowed(&self.font_data)
     }
 
     /// Decodes an image from memory (using content-based format detection and EXIF orientation)
@@ -214,11 +249,12 @@ impl Engine {
         match cached.as_ref() {
             CachedLibrary::Mono { matcher, info } => {
                 let content = if cfg.html {
+                    let embed_bytes = self.embeddable_font_bytes(cfg.embed_font);
                     render_mono_html_with_progress(
                         matcher,
                         info.cell_width,
                         info.cell_height,
-                        &self.font_data,
+                        &embed_bytes,
                         img,
                         &render_opts,
                         &cfg.font_name,
@@ -245,9 +281,10 @@ impl Engine {
             }
             CachedLibrary::Proportional { matcher, info } => {
                 let (content, stats) = if cfg.html {
+                    let embed_bytes = self.embeddable_font_bytes(cfg.embed_font);
                     render_proportional_html_with_progress(
                         matcher,
-                        &self.font_data,
+                        &embed_bytes,
                         img,
                         &render_opts,
                         &cfg.font_name,
@@ -501,9 +538,10 @@ impl Engine {
         };
 
         let html_document = if cfg.html {
+            let embed_bytes = self.embeddable_font_bytes(cfg.embed_font);
             Some(format_animated_html(
                 &frames,
-                &self.font_data,
+                &embed_bytes,
                 &cfg.font_name,
                 cfg.embed_font,
                 cfg.size_pt,
@@ -557,6 +595,7 @@ impl Engine {
             dpi_bits: cfg.dpi.to_bits(),
             line_height_mode: cfg.line_height_mode,
             line_height_px_bits: line_height_px.map(f32::to_bits),
+            variations: self.manager.canonical_variations().to_vec(),
             whitelist: whitelist.clone(),
             blacklist: blacklist.clone(),
         };
@@ -596,8 +635,9 @@ impl Engine {
                     }
                     LayoutMode::Proportional => {
                         let mut matcher = ProportionalMatcher::new();
-                        let info = matcher.load_library(
+                        let info = matcher.load_library_for_face(
                             &self.font_data,
+                            self.face_index,
                             glyphs,
                             cfg.size_pt,
                             cfg.dpi,
@@ -965,5 +1005,150 @@ mod tests {
         assert!(engine
             .render_structured_with_progress(&img, &bad_cfg, None)
             .is_err());
+    }
+
+    #[test]
+    fn engine_supports_ttc_face_selection_and_extracted_face_roundtrip() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/fonts");
+        let inter = std::fs::read(dir.join("Inter-Regular.ttf")).expect("Inter");
+        let jb = std::fs::read(dir.join("JetBrainsMono-Regular.ttf")).expect("JetBrains Mono");
+        let ttc = crate::font::tests::build_synthetic_ttc(&[&inter, &jb]);
+
+        let img = DynamicImage::ImageRgb8(image::ImageBuffer::from_pixel(
+            48,
+            48,
+            image::Rgb([150, 150, 150]),
+        ));
+
+        let eng0 = Engine::with_options(
+            ttc.clone(),
+            FontLoadOptions {
+                face_index: 0,
+                variations: vec![],
+            },
+        )
+        .unwrap();
+        let eng1 = Engine::with_options(
+            ttc.clone(),
+            FontLoadOptions {
+                face_index: 1,
+                variations: vec![],
+            },
+        )
+        .unwrap();
+        assert!(!eng0.is_monospace());
+        assert!(eng1.is_monospace());
+
+        // Static font with non-empty variations silently ignores them and shares cache
+        let mut eng_static_var = Engine::with_options(
+            inter,
+            FontLoadOptions {
+                face_index: 0,
+                variations: vec![FontVariation::new(*b"wght", 700.0)],
+            },
+        )
+        .unwrap();
+        let cfg_prop = EngineRenderConfig {
+            layout: LayoutMode::Proportional,
+            preset: Some("simple".to_string()),
+            render: RenderOptions {
+                cols: 16,
+                temp: 0.0,
+                seed: Some(7),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let r1 = eng_static_var.render(&img, &cfg_prop).unwrap();
+        assert!(!r1.cache_hit);
+        eng_static_var.set_variations(vec![]).unwrap();
+        let r2 = eng_static_var.render(&img, &cfg_prop).unwrap();
+        assert!(r2.cache_hit);
+
+        // Extracted face 1 from TTC renders identically via Engine::new
+        let extracted_jb = extract_font_face(&ttc, 1).unwrap();
+        let eng_ext = Engine::new(extracted_jb).unwrap();
+        let cfg_mono = EngineRenderConfig {
+            layout: LayoutMode::Mono,
+            preset: Some("simple".to_string()),
+            render: RenderOptions {
+                cols: 16,
+                temp: 0.0,
+                seed: Some(7),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let out_ttc = eng1.render(&img, &cfg_mono).unwrap();
+        let out_ext = eng_ext.render(&img, &cfg_mono).unwrap();
+        assert_eq!(out_ttc.content, out_ext.content);
+    }
+
+    #[test]
+    fn engine_variable_font_set_variations_isolates_and_reuses_cache() {
+        let candidates = [
+            "C:\\Windows\\Fonts\\bahnschrift.ttf",
+            "C:\\Windows\\Fonts\\CascadiaMono.ttf",
+            "/System/Library/Fonts/SFNS.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Variable.ttf",
+        ];
+        let Some(font_bytes) = candidates.iter().find_map(|p| std::fs::read(p).ok()) else {
+            return;
+        };
+
+        let img = DynamicImage::ImageRgb8(image::ImageBuffer::from_pixel(
+            48,
+            48,
+            image::Rgb([130, 130, 130]),
+        ));
+        let cfg = EngineRenderConfig {
+            layout: LayoutMode::Proportional,
+            preset: Some("ascii".to_string()),
+            render: RenderOptions {
+                cols: 20,
+                temp: 0.0,
+                seed: Some(42),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut engine = Engine::with_options(
+            font_bytes,
+            FontLoadOptions {
+                face_index: 0,
+                variations: vec![FontVariation::new(*b"wght", 300.0)],
+            },
+        )
+        .unwrap();
+
+        let out_300 = engine.render(&img, &cfg).unwrap();
+        assert!(!out_300.cache_hit);
+
+        engine
+            .set_variations(vec![FontVariation::new(*b"wght", 700.0)])
+            .unwrap();
+        let out_700 = engine.render(&img, &cfg).unwrap();
+        assert!(!out_700.cache_hit);
+
+        // Switching back to 300 hits LRU cache directly
+        engine
+            .set_variations(vec![FontVariation::new(*b"wght", 300.0)])
+            .unwrap();
+        let out_300_cached = engine.render(&img, &cfg).unwrap();
+        assert!(out_300_cached.cache_hit);
+        assert_eq!(out_300.content, out_300_cached.content);
+
+        // Max density of wght=700 library must be strictly higher than wght=300
+        let max_d = |m: &LibraryMetrics| match m {
+            LibraryMetrics::Mono(i) => i.max_density,
+            LibraryMetrics::Proportional(i) => i.max_density,
+        };
+        assert!(
+            max_d(&out_700.library) > max_d(&out_300.library),
+            "expected wght=700 max_density ({}) > wght=300 ({})",
+            max_d(&out_700.library),
+            max_d(&out_300.library)
+        );
     }
 }

@@ -2,7 +2,7 @@
 
 `libaaa` (*Advanced ASCII Art*) is a font-aware ASCII and proportional typesetting art engine written in Rust.
 
-Rather than mapping pixel brightness through a static character ramp, `libaaa` rasterizes the target TrueType/OpenType font at the exact requested point size and DPI, indexes every glyph with a two-stage structural descriptor, and renders either a fixed-column monospace grid or a variable-width proportional layout with OpenType kerning and ligature avoidance.
+Rather than mapping pixel brightness through a static character ramp, `libaaa` rasterizes the target TrueType/OpenType font (including TTC/OTC collections and OpenType Variable Fonts) at the exact requested point size and DPI, indexes every glyph with a two-stage structural descriptor, and renders either a fixed-column monospace grid or a variable-width proportional layout with OpenType kerning and ligature avoidance.
 
 Live Demo (WebAssembly): https://ecspoo.github.io/libaaa/
 
@@ -199,6 +199,8 @@ Both `animate` and `stream` default to `--temp 0.0` and apply temporal luma stab
 | Option | Default | Description |
 | :--- | :--- | :--- |
 | `--layout <mono\|proportional>` | `mono` | Fixed monospace grid or variable-width 1D DP layout |
+| `--face-index <u32>` | `0` | Face index inside a TTC/OTC font collection |
+| `--var <TAG=VALUE>` | none | Variable font axis coordinates (repeatable or comma-separated, e.g. `--var wght=700`) |
 | `--line-height-mode <hhea\|typo\|win>` | `hhea` | Vertical line-height metric source (`typo`/`auto` respects `OS/2.fsSelection` `USE_TYPO_METRICS`; `win` follows DirectWrite) |
 | `--line-height-px <f32>` | none | Optional explicit line height in pixels overriding automatic font metrics |
 | `--cols <u32>` | `80` | Columns (proportional: target width in average glyph widths) |
@@ -223,9 +225,9 @@ Both `animate` and `stream` default to `--temp 0.0` and apply temporal luma stab
 
 All bindings share `libaaa_core::engine::Engine` with automatic glyph library caching across repeated calls and configurable line-height metrics (`line_height_mode`: `"hhea"` | `"typo"` / `"auto"` | `"win"`, plus optional `line_height_px` override):
 
-- **WebAssembly (`crates/wasm`)**: Build with `RUSTFLAGS="-C target-feature=+simd128" wasm-pack build crates/wasm --target web` (or `cargo build --release -p libaaa-wasm --target wasm32-unknown-unknown` + `wasm-bindgen --target web`). Exposes `WasmEngine::is_monospace`, `WasmEngine::render`, `WasmEngine::render_with_options`, `WasmEngine::render_structured` (plain text + packed UTF-16 RGB color runs), and `WasmEngine::render_animation` (returning `WasmAnimation` with per-frame access and HTML export).
-- **Python (`crates/python`)**: Build with `maturin develop --release -m crates/python/Cargo.toml`. Releases the GIL during rendering and exposes `PythonEngine.is_monospace()`, `render(...)`, `render_structured(...)`, `render_animation_html(...)`, and `render_animation_frames(...)`.
-- **C/C++ FFI (`crates/ffi`)**: Generate C header via `cbindgen --config crates/ffi/cbindgen.toml --crate libaaa-ffi --output libaaa.h`. Exposes `libaaa_engine_render`, `libaaa_engine_render_ex` (with `LibaaaRenderOptions`, including `LibaaaLineHeightMode` and `line_height_px`), and `libaaa_engine_render_animation_html`; all `extern "C"` entrypoints guard against unwinding and report errors via `libaaa_last_error()`.
+- **WebAssembly (`crates/wasm`)**: Build with `RUSTFLAGS="-C target-feature=+simd128" wasm-pack build crates/wasm --target web` (or `cargo build --release -p libaaa-wasm --target wasm32-unknown-unknown` + `wasm-bindgen --target web`). Exposes `WasmEngine` (`new`, `from_options`, `set_variations`, `face_index`, `is_monospace`, `render`, `render_with_options`, `render_structured`, `render_animation`) plus `inspect_font` and `extract_font_face`.
+- **Python (`crates/python`)**: Build with `maturin develop --release -m crates/python/Cargo.toml`. Releases the GIL during rendering and exposes `PythonEngine(font_bytes, face_index=0, variations="")` (`set_variations`, `face_index`, `is_monospace`, `render`, `render_structured`, `render_animation_html`, `render_animation_frames`) plus `inspect_font` and `extract_font_face`.
+- **C/C++ FFI (`crates/ffi`)**: Generate C header via `cbindgen --config crates/ffi/cbindgen.toml --crate libaaa-ffi --output libaaa.h`. Exposes `libaaa_engine_new`, `libaaa_engine_new_ex` (`face_index`, `variations`), `libaaa_engine_set_variations`, `libaaa_engine_is_monospace`, `libaaa_inspect_font`, `libaaa_extract_font_face`, `libaaa_engine_render`, `libaaa_engine_render_ex` (with `LibaaaRenderOptions`, including `LibaaaLineHeightMode` and `line_height_px`), and `libaaa_engine_render_animation_html`; all `extern "C"` entrypoints guard against unwinding and report errors via `libaaa_last_error()`.
 
 ---
 

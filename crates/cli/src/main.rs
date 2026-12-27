@@ -4,7 +4,9 @@ use libaaa_core::animation::{TemporalTracker, DEFAULT_TEMPORAL_THRESHOLD};
 use libaaa_core::color::ColorMode;
 use libaaa_core::decode::{decode_image_bytes, decode_image_path};
 use libaaa_core::engine::{Engine, EngineRenderConfig, LibraryMetrics};
-use libaaa_core::font::{FontManager, LineHeightMode};
+use libaaa_core::font::{
+    inspect_font, parse_variations, FontLoadOptions, FontManager, LineHeightMode,
+};
 use libaaa_core::generator::{LayoutMode, RenderOptions};
 use libaaa_core::shaping::DEFAULT_KERN_THRESHOLD_PX;
 use std::fs::File;
@@ -110,6 +112,14 @@ struct RenderArgs {
     #[arg(short, long)]
     font: PathBuf,
 
+    /// Face index inside a TTC/OTC font collection (0 for standalone fonts)
+    #[arg(long, default_value_t = 0)]
+    face_index: u32,
+
+    /// Variable font axis coordinates (e.g. --var wght=700 --var wdth=100 or --var wght=700,wdth=100)
+    #[arg(long = "var", value_name = "TAG=VALUE")]
+    variations: Vec<String>,
+
     /// Font size (pt)
     #[arg(short, long, default_value_t = 12.0)]
     size: f32,
@@ -196,6 +206,19 @@ struct RenderArgs {
 }
 
 impl RenderArgs {
+    fn font_load_options(&self) -> Result<FontLoadOptions, io::Error> {
+        let mut parsed = Vec::new();
+        for spec in &self.variations {
+            let mut items = parse_variations(spec)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            parsed.append(&mut items);
+        }
+        Ok(FontLoadOptions {
+            face_index: self.face_index,
+            variations: parsed,
+        })
+    }
+
     fn to_engine_config(
         &self,
         temp: f32,
@@ -250,6 +273,14 @@ enum Commands {
         /// Local path to the font file
         #[arg(short, long)]
         path: PathBuf,
+
+        /// Face index inside a TTC/OTC font collection (0 for standalone fonts)
+        #[arg(long, default_value_t = 0)]
+        face_index: u32,
+
+        /// Variable font axis coordinates (e.g. --var wght=700)
+        #[arg(long = "var", value_name = "TAG=VALUE")]
+        variations: Vec<String>,
 
         /// Font size (pt)
         #[arg(short, long, default_value_t = 12.0)]
@@ -450,9 +481,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::TestFont { path, size, dpi } => {
+        Commands::TestFont {
+            path,
+            face_index,
+            variations,
+            size,
+            dpi,
+        } => {
             let font_data = read_file(&path)?;
-            let manager = FontManager::new(&font_data)
+            if let Ok(info) = inspect_font(&font_data) {
+                if info.is_collection {
+                    eprintln!("collection: {} faces", info.faces.len());
+                    for f in &info.faces {
+                        eprintln!(
+                            "  [{}] {} ({}){}{}",
+                            f.index,
+                            f.family,
+                            f.style,
+                            if f.is_monospace { " [mono]" } else { "" },
+                            if f.is_variable { " [var]" } else { "" }
+                        );
+                    }
+                }
+                if let Some(face_info) = info.faces.get(face_index as usize) {
+                    if !face_info.axes.is_empty() {
+                        let axes_summary: Vec<String> = face_info
+                            .axes
+                            .iter()
+                            .map(|a| format!("{}={}..{} (default {})", a.tag, a.min, a.max, a.default))
+                            .collect();
+                        eprintln!("axes: {}", axes_summary.join(", "));
+                    }
+                }
+            }
+
+            let mut parsed_vars = Vec::new();
+            for spec in &variations {
+                parsed_vars.append(
+                    &mut parse_variations(spec)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+                );
+            }
+            let opts = FontLoadOptions {
+                face_index,
+                variations: parsed_vars,
+            };
+            let manager = FontManager::with_options(&font_data, &opts)
                 .map_err(|e| format!("failed to load font: {}", e))?;
 
             let is_mono = manager.is_monospace();
@@ -492,7 +566,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             render,
         } => {
             let font_data = read_file(&render.font)?;
-            let engine = Engine::new(font_data)
+            let load_opts = render.font_load_options()?;
+            let engine = Engine::with_options(font_data, load_opts)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
             let img = if let Some(p) = input {
@@ -545,7 +620,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             render,
         } => {
             let font_data = read_file(&render.font)?;
-            let engine = Engine::new(font_data)
+            let load_opts = render.font_load_options()?;
+            let engine = Engine::with_options(font_data, load_opts)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
             let anim_bytes = if let Some(p) = input {
@@ -621,7 +697,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or("frame dimensions overflow")?;
 
             let font_data = read_file(&render.font)?;
-            let engine = Engine::new(font_data)
+            let load_opts = render.font_load_options()?;
+            let engine = Engine::with_options(font_data, load_opts)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             let cfg = render.to_engine_config(temp, false, false, "CustomFont".to_string());
 
