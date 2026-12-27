@@ -82,6 +82,9 @@ pub struct LibaaaRenderOptions {
     pub line_height_mode: LibaaaLineHeightMode,
     /// Optional explicit line height in pixels (`<= 0.0` uses automatic font metrics).
     pub line_height_px: f32,
+    /// Optional custom character whitelist UTF-8 C string (`NULL` or empty uses `preset`;
+    /// when non-empty, overrides `preset` and allows Unicode block elements).
+    pub whitelist: *const c_char,
 }
 
 /// Returns default `LibaaaRenderOptions` suitable for initializing before overriding fields.
@@ -110,6 +113,7 @@ pub extern "C" fn libaaa_render_options_default() -> LibaaaRenderOptions {
         font_name: std::ptr::null(),
         line_height_mode: LibaaaLineHeightMode::Hhea,
         line_height_px: 0.0,
+        whitelist: std::ptr::null(),
     }
 }
 
@@ -430,13 +434,27 @@ pub unsafe extern "C" fn libaaa_engine_render(
 }
 
 unsafe fn options_to_engine_config(opts: &LibaaaRenderOptions) -> EngineRenderConfig {
-    let preset = if opts.preset.is_null() {
-        Some("ascii".to_string())
+    let custom_whitelist = if opts.whitelist.is_null() {
+        None
     } else {
-        match CStr::from_ptr(opts.preset).to_str() {
+        match CStr::from_ptr(opts.whitelist).to_str() {
             Ok(s) if !s.is_empty() => Some(s.to_string()),
             _ => None,
         }
+    };
+
+    let (preset, whitelist, allow_blocks) = if let Some(w) = custom_whitelist {
+        (None, Some(w), true)
+    } else {
+        let preset = if opts.preset.is_null() {
+            Some("ascii".to_string())
+        } else {
+            match CStr::from_ptr(opts.preset).to_str() {
+                Ok(s) if !s.is_empty() => Some(s.to_string()),
+                _ => None,
+            }
+        };
+        (preset, None, false)
     };
 
     let font_name = if opts.font_name.is_null() {
@@ -478,9 +496,9 @@ unsafe fn options_to_engine_config(opts: &LibaaaRenderOptions) -> EngineRenderCo
         line_height_px,
         kern_threshold: opts.kern_threshold,
         preset,
-        whitelist: None,
+        whitelist,
         blacklist: None,
-        allow_blocks: false,
+        allow_blocks,
         html: opts.html,
         embed_font: opts.embed_font,
         font_name,
@@ -715,7 +733,57 @@ mod tests {
         assert_eq!(opts.color_mode, LibaaaColorMode::Compensated);
         assert_eq!(opts.line_height_mode, LibaaaLineHeightMode::Hhea);
         assert_eq!(opts.line_height_px, 0.0);
+        assert!(opts.whitelist.is_null());
         assert!(!opts.invert);
         assert!(!opts.use_seed);
+    }
+
+    #[test]
+    fn whitelist_option_overrides_preset_and_allows_block_chars() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let font_bytes =
+            std::fs::read(root.join("web/fonts/JetBrainsMono-Regular.ttf")).expect("JetBrainsMono");
+        let img_bytes = std::fs::read(root.join("assets/sample.png")).expect("sample.png");
+
+        unsafe {
+            let engine = libaaa_engine_new(font_bytes.as_ptr(), font_bytes.len());
+            assert!(!engine.is_null());
+
+            let preset = CString::new("ascii").unwrap();
+            let wl_bin = CString::new("01 ").unwrap();
+            let mut opts = libaaa_render_options_default();
+            opts.cols = 32;
+            opts.size_pt = 12.0;
+            opts.dpi = 72.0;
+            opts.temp = 0.0;
+            opts.preset = preset.as_ptr();
+            opts.whitelist = wl_bin.as_ptr();
+
+            let out_bin_ptr =
+                libaaa_engine_render_ex(engine, img_bytes.as_ptr(), img_bytes.len(), &opts);
+            assert!(!out_bin_ptr.is_null());
+            let out_bin = CStr::from_ptr(out_bin_ptr).to_str().unwrap().to_string();
+            libaaa_string_free(out_bin_ptr);
+            assert!(!out_bin.is_empty());
+            assert!(out_bin
+                .chars()
+                .all(|c| matches!(c, '0' | '1' | ' ' | '\n')));
+
+            let wl_blocks = CString::new("█▓▒░ ").unwrap();
+            opts.whitelist = wl_blocks.as_ptr();
+            let out_blk_ptr =
+                libaaa_engine_render_ex(engine, img_bytes.as_ptr(), img_bytes.len(), &opts);
+            assert!(!out_blk_ptr.is_null());
+            let out_blk = CStr::from_ptr(out_blk_ptr).to_str().unwrap().to_string();
+            libaaa_string_free(out_blk_ptr);
+            assert!(out_blk
+                .chars()
+                .all(|c| matches!(c, '█' | '▓' | '▒' | '░' | ' ' | '\n')));
+            assert!(out_blk
+                .chars()
+                .any(|c| matches!(c, '█' | '▓' | '▒' | '░')));
+
+            libaaa_engine_free(engine);
+        }
     }
 }

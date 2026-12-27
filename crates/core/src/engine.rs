@@ -1256,4 +1256,71 @@ mod tests {
             rendered_aspect
         );
     }
+
+    #[test]
+    fn custom_whitelist_restricts_output_and_allows_blocks_when_enabled() {
+        let font_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../web/fonts/JetBrainsMono-Regular.ttf");
+        let font_bytes = std::fs::read(&font_path).expect("bundled JetBrainsMono-Regular.ttf");
+        let engine = Engine::new(font_bytes).unwrap();
+
+        // Gradient image covering dark, midtone, and highlight luminance
+        let img = DynamicImage::ImageRgb8(image::ImageBuffer::from_fn(64, 64, |x, _| {
+            let v = (x * 4).min(255) as u8;
+            image::Rgb([v, v, v])
+        }));
+
+        let bin_cfg = EngineRenderConfig {
+            size_pt: 12.0,
+            dpi: 72.0,
+            layout: LayoutMode::Mono,
+            preset: None,
+            whitelist: Some("01 ".to_string()),
+            allow_blocks: true,
+            render: RenderOptions {
+                cols: 32,
+                temp: 0.0,
+                seed: Some(7),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let out_bin = engine
+            .render_structured_with_progress(&img, &bin_cfg, None)
+            .unwrap();
+        assert!(!out_bin.cache_hit);
+        assert!(!out_bin.rendered.text.is_empty());
+        assert!(
+            out_bin
+                .rendered
+                .text
+                .chars()
+                .all(|c| matches!(c, '0' | '1' | ' ' | '\n')),
+            "binary whitelist output contained unexpected char: {:?}",
+            out_bin.rendered.text
+        );
+
+        let block_cfg = EngineRenderConfig {
+            whitelist: Some("█▓▒░ ".to_string()),
+            allow_blocks: true,
+            ..bin_cfg
+        };
+        let out_blk = engine
+            .render_structured_with_progress(&img, &block_cfg, None)
+            .unwrap();
+        assert!(!out_blk.cache_hit);
+        assert!(out_blk
+            .rendered
+            .text
+            .chars()
+            .all(|c| matches!(c, '█' | '▓' | '▒' | '░' | ' ' | '\n')));
+        assert!(
+            out_blk
+                .rendered
+                .text
+                .chars()
+                .any(|c| matches!(c, '█' | '▓' | '▒' | '░')),
+            "expected block elements to survive DEFAULT_BLOCK_BLACKLIST when allow_blocks=true"
+        );
+    }
 }

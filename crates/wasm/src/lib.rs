@@ -33,12 +33,26 @@ fn build_engine_config(
     seed: Option<u64>,
     line_height_mode: Option<String>,
     line_height_px: Option<f32>,
-) -> Result<EngineRenderConfig, JsValue> {
-    let layout_mode = parse_layout_mode(layout).map_err(|e| JsValue::from_str(&e))?;
-    let parsed_color_mode = parse_color_mode(color_mode).map_err(|e| JsValue::from_str(&e))?;
+    whitelist: Option<String>,
+) -> Result<EngineRenderConfig, String> {
+    let layout_mode = parse_layout_mode(layout)?;
+    let parsed_color_mode = parse_color_mode(color_mode)?;
     let parsed_line_height_mode = match line_height_mode.as_deref() {
-        Some(m) => parse_line_height_mode(m).map_err(|e| JsValue::from_str(&e))?,
+        Some(m) => parse_line_height_mode(m)?,
         None => LineHeightMode::Hhea,
+    };
+
+    let (resolved_preset, resolved_whitelist, allow_blocks) = match whitelist {
+        Some(w) if !w.is_empty() => (None, Some(w), true),
+        _ => (
+            if preset.is_empty() {
+                None
+            } else {
+                Some(preset.to_string())
+            },
+            None,
+            false,
+        ),
     };
 
     Ok(EngineRenderConfig {
@@ -48,14 +62,10 @@ fn build_engine_config(
         line_height_mode: parsed_line_height_mode,
         line_height_px,
         kern_threshold,
-        preset: if preset.is_empty() {
-            None
-        } else {
-            Some(preset.to_string())
-        },
-        whitelist: None,
+        preset: resolved_preset,
+        whitelist: resolved_whitelist,
         blacklist: None,
-        allow_blocks: false,
+        allow_blocks,
         html,
         embed_font,
         font_name: font_name.to_string(),
@@ -300,13 +310,15 @@ impl WasmEngine {
             None,
             None,
             None,
+            None,
         )
     }
 
     /// Full rendering API exposing proportional 1D DP layout, color modes, invert,
     /// sharpening, error diffusion, repetition penalty, kerning threshold, RNG seed,
     /// an optional JS progress callback `(progress: number) => void` in `[0, 1]`,
-    /// and optional line-height controls (`"hhea"` | `"typo"` / `"auto"` | `"win"`, plus explicit `line_height_px`).
+    /// optional line-height controls (`"hhea"` | `"typo"` / `"auto"` | `"win"`, plus explicit `line_height_px`),
+    /// and an optional custom character `whitelist` (overrides `preset` and allows block glyphs when non-empty).
     #[allow(clippy::too_many_arguments)]
     pub fn render_with_options(
         &self,
@@ -333,6 +345,7 @@ impl WasmEngine {
         on_progress: Option<js_sys::Function>,
         line_height_mode: Option<String>,
         line_height_px: Option<f32>,
+        whitelist: Option<String>,
     ) -> Result<String, JsValue> {
         let cfg = build_engine_config(
             cols,
@@ -356,7 +369,9 @@ impl WasmEngine {
             seed,
             line_height_mode,
             line_height_px,
-        )?;
+            whitelist,
+        )
+        .map_err(|e| JsValue::from_str(&e))?;
         let mut js_cb = |p: f32| {
             if let Some(ref f) = on_progress {
                 let _ = f.call1(&JsValue::NULL, &JsValue::from_f64(p as f64));
@@ -375,8 +390,9 @@ impl WasmEngine {
     }
 
     /// Renders structured plain text + packed UTF-16 RGB color runs (ideal for Figma `TextNode`s
-    /// and native rich-text consumers), optionally reporting real progress `[0, 1]` via `on_progress`
-    /// and configuring line-height calculation (`"hhea"` | `"typo"` / `"auto"` | `"win"`, plus explicit `line_height_px`).
+    /// and native rich-text consumers), optionally reporting real progress `[0, 1]` via `on_progress`,
+    /// configuring line-height calculation (`"hhea"` | `"typo"` / `"auto"` | `"win"`, plus explicit `line_height_px`),
+    /// and supplying a custom character `whitelist` (overrides `preset` and allows block glyphs when non-empty).
     #[allow(clippy::too_many_arguments)]
     pub fn render_structured(
         &self,
@@ -400,6 +416,7 @@ impl WasmEngine {
         on_progress: Option<js_sys::Function>,
         line_height_mode: Option<String>,
         line_height_px: Option<f32>,
+        whitelist: Option<String>,
     ) -> Result<WasmStructuredRender, JsValue> {
         let cfg = build_engine_config(
             cols,
@@ -423,7 +440,9 @@ impl WasmEngine {
             seed,
             line_height_mode,
             line_height_px,
-        )?;
+            whitelist,
+        )
+        .map_err(|e| JsValue::from_str(&e))?;
         let mut js_cb = |p: f32| {
             if let Some(ref f) = on_progress {
                 let _ = f.call1(&JsValue::NULL, &JsValue::from_f64(p as f64));
@@ -444,7 +463,8 @@ impl WasmEngine {
     }
 
     /// Decodes an animated GIF, APNG, or WebP and renders all frames with temporal stabilization,
-    /// optionally reporting progress `[0, 1]` via `on_progress` and configuring line height.
+    /// optionally reporting progress `[0, 1]` via `on_progress`, configuring line height, and
+    /// supplying a custom character `whitelist` (overrides `preset` and allows block glyphs when non-empty).
     #[allow(clippy::too_many_arguments)]
     pub fn render_animation(
         &self,
@@ -474,6 +494,7 @@ impl WasmEngine {
         on_progress: Option<js_sys::Function>,
         line_height_mode: Option<String>,
         line_height_px: Option<f32>,
+        whitelist: Option<String>,
     ) -> Result<WasmAnimation, JsValue> {
         let cfg = build_engine_config(
             cols,
@@ -497,7 +518,9 @@ impl WasmEngine {
             seed,
             line_height_mode,
             line_height_px,
-        )?;
+            whitelist,
+        )
+        .map_err(|e| JsValue::from_str(&e))?;
         let mut js_cb = |p: f32| {
             if let Some(ref f) = on_progress {
                 let _ = f.call1(&JsValue::NULL, &JsValue::from_f64(p as f64));
@@ -520,5 +543,61 @@ impl WasmEngine {
             )
             .map_err(|e| JsValue::from_str(&e))?;
         Ok(WasmAnimation { inner })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_cfg(preset: &str, whitelist: Option<String>) -> EngineRenderConfig {
+        build_engine_config(
+            64,
+            12.0,
+            72.0,
+            5,
+            0.0,
+            false,
+            false,
+            preset,
+            "mono",
+            "compensated",
+            false,
+            1.0,
+            0.35,
+            0.25,
+            0.06,
+            0.25,
+            false,
+            "CustomFont",
+            Some(7),
+            None,
+            None,
+            whitelist,
+        )
+        .expect("valid config")
+    }
+
+    #[test]
+    fn whitelist_overrides_preset_and_enables_block_elements() {
+        let default_cfg = make_cfg("ascii", None);
+        assert_eq!(default_cfg.preset.as_deref(), Some("ascii"));
+        assert_eq!(default_cfg.whitelist, None);
+        assert!(!default_cfg.allow_blocks);
+
+        let empty_wl_cfg = make_cfg("ascii", Some(String::new()));
+        assert_eq!(empty_wl_cfg.preset.as_deref(), Some("ascii"));
+        assert_eq!(empty_wl_cfg.whitelist, None);
+        assert!(!empty_wl_cfg.allow_blocks);
+
+        let binary_cfg = make_cfg("ascii", Some("01 ".to_string()));
+        assert_eq!(binary_cfg.preset, None);
+        assert_eq!(binary_cfg.whitelist.as_deref(), Some("01 "));
+        assert!(binary_cfg.allow_blocks);
+
+        let block_cfg = make_cfg("ascii", Some("█▓▒░ ".to_string()));
+        assert_eq!(block_cfg.preset, None);
+        assert_eq!(block_cfg.whitelist.as_deref(), Some("█▓▒░ "));
+        assert!(block_cfg.allow_blocks);
     }
 }

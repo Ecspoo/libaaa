@@ -34,10 +34,24 @@ fn build_engine_config(
     seed: Option<u64>,
     line_height_mode: &str,
     line_height_px: Option<f32>,
+    whitelist: Option<&str>,
 ) -> PyResult<EngineRenderConfig> {
     let layout_mode = parse_layout_mode(layout).map_err(PyValueError::new_err)?;
     let parsed_color_mode = parse_color_mode(color_mode).map_err(PyValueError::new_err)?;
     let parsed_lh_mode = parse_line_height_mode(line_height_mode).map_err(PyValueError::new_err)?;
+
+    let (resolved_preset, resolved_whitelist, allow_blocks) = match whitelist {
+        Some(w) if !w.is_empty() => (None, Some(w.to_string()), true),
+        _ => (
+            if preset.is_empty() {
+                None
+            } else {
+                Some(preset.to_string())
+            },
+            None,
+            false,
+        ),
+    };
 
     Ok(EngineRenderConfig {
         size_pt,
@@ -46,14 +60,10 @@ fn build_engine_config(
         line_height_mode: parsed_lh_mode,
         line_height_px,
         kern_threshold,
-        preset: if preset.is_empty() {
-            None
-        } else {
-            Some(preset.to_string())
-        },
-        whitelist: None,
+        preset: resolved_preset,
+        whitelist: resolved_whitelist,
         blacklist: None,
-        allow_blocks: false,
+        allow_blocks,
         html,
         embed_font,
         font_name: font_name.to_string(),
@@ -181,7 +191,8 @@ impl PythonEngine {
         font_name = "CustomFont",
         seed = None,
         line_height_mode = "hhea",
-        line_height_px = None
+        line_height_px = None,
+        whitelist = None
     ))]
     fn render(
         &self,
@@ -208,6 +219,7 @@ impl PythonEngine {
         seed: Option<u64>,
         line_height_mode: &str,
         line_height_px: Option<f32>,
+        whitelist: Option<&str>,
     ) -> PyResult<String> {
         let cfg = build_engine_config(
             cols,
@@ -231,6 +243,7 @@ impl PythonEngine {
             seed,
             line_height_mode,
             line_height_px,
+            whitelist,
         )?;
         let result = py.allow_threads(|| self.engine.render_bytes(image_bytes, &cfg));
         result.map(|o| o.content).map_err(PyValueError::new_err)
@@ -257,7 +270,8 @@ impl PythonEngine {
         kern_threshold = 0.25,
         seed = None,
         line_height_mode = "hhea",
-        line_height_px = None
+        line_height_px = None,
+        whitelist = None
     ))]
     fn render_structured(
         &self,
@@ -281,6 +295,7 @@ impl PythonEngine {
         seed: Option<u64>,
         line_height_mode: &str,
         line_height_px: Option<f32>,
+        whitelist: Option<&str>,
     ) -> PyResult<PyStructuredRender> {
         let cfg = build_engine_config(
             cols,
@@ -304,6 +319,7 @@ impl PythonEngine {
             seed,
             line_height_mode,
             line_height_px,
+            whitelist,
         )?;
         let result = py.allow_threads(|| {
             self.engine
@@ -340,7 +356,8 @@ impl PythonEngine {
         loop_anim = true,
         fps = None,
         line_height_mode = "hhea",
-        line_height_px = None
+        line_height_px = None,
+        whitelist = None
     ))]
     fn render_animation_html(
         &self,
@@ -369,6 +386,7 @@ impl PythonEngine {
         fps: Option<f32>,
         line_height_mode: &str,
         line_height_px: Option<f32>,
+        whitelist: Option<&str>,
     ) -> PyResult<String> {
         let cfg = build_engine_config(
             cols,
@@ -392,6 +410,7 @@ impl PythonEngine {
             seed,
             line_height_mode,
             line_height_px,
+            whitelist,
         )?;
         let result = py.allow_threads(|| {
             self.engine
@@ -428,7 +447,8 @@ impl PythonEngine {
         temporal_threshold = DEFAULT_TEMPORAL_THRESHOLD,
         fps = None,
         line_height_mode = "hhea",
-        line_height_px = None
+        line_height_px = None,
+        whitelist = None
     ))]
     fn render_animation_frames(
         &self,
@@ -457,6 +477,7 @@ impl PythonEngine {
         fps: Option<f32>,
         line_height_mode: &str,
         line_height_px: Option<f32>,
+        whitelist: Option<&str>,
     ) -> PyResult<Vec<(String, u32)>> {
         let cfg = build_engine_config(
             cols,
@@ -480,6 +501,7 @@ impl PythonEngine {
             seed,
             line_height_mode,
             line_height_px,
+            whitelist,
         )?;
         let result = py.allow_threads(|| {
             self.engine
